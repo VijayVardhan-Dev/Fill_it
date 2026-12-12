@@ -165,6 +165,8 @@ function App() {
   const [workAuthorization, setWorkAuthorization] = useState('');
   const [jargonAnswer, setJargonAnswer] = useState('');
   const [aiAnswer, setAiAnswer] = useState('');
+  const [fileResult, setFileResult] = useState('');
+  const [bridgeResult, setBridgeResult] = useState('');
   const update = (key: keyof typeof form) => (value: string) => setForm((current) => ({ ...current, [key]: value }));
 
   return (
@@ -280,6 +282,42 @@ function App() {
             Why are you interested in this role?
             <textarea id="sandbox-ai-textarea" name="motivation" value={aiAnswer} onChange={(event) => setAiAnswer(event.currentTarget.value)} placeholder="Your selected draft will appear here" style={{ ...inputStyle, minHeight: 120, resize: 'vertical' }} />
           </label>
+        </section>
+
+        <section style={cardStyle}>
+          <h2 style={{ margin: '0 0 6px', fontSize: 20 }}>Test #10 · 50 KB JPG Validator & PDF Slicer</h2>
+          <p style={{ margin: '0 0 16px', color: '#69758a', fontSize: 14 }}>Max file size: 50 KB. Click to pick from Vault, slice a PDF, or auto-compress photos and convert PNG/WebP to JPG.</p>
+          <input
+            type="file"
+            accept=".jpg,.jpeg,.pdf"
+            data-max-size-kb="50"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              if (!file) return;
+              setFileResult(`Local file ready: ${file.name} · ${Math.max(1, Math.round(file.size / 1024))} KB`);
+            }}
+          />
+          <p style={{ color: '#69758a', fontSize: 13 }}>{fileResult}</p>
+        </section>
+
+        <section style={cardStyle}>
+          <h2 style={{ margin: '0 0 6px', fontSize: 20 }}>Test #11 · Universal Encrypted QR Bridge</h2>
+          <p style={{ margin: '0 0 16px', color: '#69758a', fontSize: 14 }}>Click any file input (or the upload trigger below) and choose Receive from Phone (QR), or open the FillIt extension Popup / Knowledge Vault to transfer directly.</p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <button type="button" style={{ padding: '10px 14px', borderRadius: 9, border: '1px solid #cbd3e1', background: '#f8fafc', cursor: 'pointer', fontWeight: 600 }}>
+              Upload Document (hidden input)
+            </button>
+            <input
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (!file) return;
+                setBridgeResult(`Injected into hidden input: ${file.name} · ${Math.max(1, Math.round(file.size / 1024))} KB`);
+              }}
+            />
+          </div>
+          <p style={{ color: '#69758a', fontSize: 13 }}>{bridgeResult || 'Open FillIt QR Bridge on a file input to receive a phone file.'}</p>
         </section>
 
         <footer style={{ color: '#7b879b', fontSize: 12 }}>

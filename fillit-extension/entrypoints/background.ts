@@ -1,9 +1,29 @@
 import { resetGraph, saveLearnedField, syncGraph, writeGraph } from '../core/db';
 import { executeLiveAi } from '../core/aiCoPilotEngine';
+import { BackgroundBridgeManager } from '../core/bridgeManager';
+import { ensureVaultSeeded } from '../core/binaryStore';
 import type { RuntimeMessage } from '../core/types';
 
+const BRIDGE_MESSAGE_TYPES = new Set([
+  'GET_BRIDGE_STATE',
+  'START_BRIDGE_SESSION',
+  'RESET_BRIDGE_SESSION',
+  'GET_BRIDGE_CONFIG',
+  'SET_BRIDGE_CONFIG',
+  'LIST_BRIDGE_FILES',
+  'GET_BRIDGE_FILE_DATA',
+  'DELETE_RECEIVED_FILE',
+  'SAVE_RECEIVED_TO_VAULT',
+  'DOWNLOAD_RECEIVED_FILE',
+  'SAVE_VAULT_FILE',
+  'DELETE_VAULT_FILE',
+  'NOTIFY_FILES_CHANGED',
+]);
+
 export default defineBackground(() => {
+  const bridgeManager = new BackgroundBridgeManager();
   void syncGraph();
+  void ensureVaultSeeded();
 
   browser.runtime.onMessage.addListener((message: RuntimeMessage) => {
     if (message.type === 'SAVE_LEARNED_FIELD' && message.field) {
@@ -17,6 +37,15 @@ export default defineBackground(() => {
     if (['ASK_AI_COPILOT', 'GENERATE_TEXTAREA_DRAFTS', 'PARSE_RESUME_TEXT'].includes(message.type)) {
       return syncGraph().then((graph) => executeLiveAi(message, graph));
     }
+
+    if (message.type === 'OPEN_VAULT') {
+      return browser.tabs.create({ url: browser.runtime.getURL('/vault.html') }).then(() => ({ ok: true }));
+    }
+
+    if (BRIDGE_MESSAGE_TYPES.has(message.type)) {
+      return bridgeManager.handleRuntimeMessage(message);
+    }
+
     return false;
   });
 });

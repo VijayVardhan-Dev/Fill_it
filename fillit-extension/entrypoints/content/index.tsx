@@ -1,10 +1,10 @@
 import './style.css';
 import ReactDOM from 'react-dom/client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FieldContext, FillableField } from '../../core/types';
 import type { KnowledgeGraph } from '../../core/types';
 import { extractFieldContext } from './contextExtractor';
-import { listenForFieldInteractions } from './domListener';
+import { listenForFieldInteractions, type FieldTargetState } from './domListener';
 import { FillItPopover } from './components/FillItPopover';
 import { SilentLearnToast } from './components/SilentLearnToast';
 import { getGraphSnapshot, sendGraphMessage, subscribeToGraph } from '../../core/storageBridge';
@@ -13,10 +13,15 @@ import { listenForShakeToAsk } from './shakeDetector';
 
 function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
   const [activeField, setActiveField] = useState<FillableField | null>(null);
+  const [anchorElement, setAnchorElement] = useState<HTMLElement | null>(null);
   const [context, setContext] = useState<FieldContext | null>(null);
   const [graph, setGraph] = useState<KnowledgeGraph | null>(null);
   const [learnCandidate, setLearnCandidate] = useState<{ field: FillableField; label: string; value: string } | null>(null);
   const [copilotField, setCopilotField] = useState<FillableField | null>(null);
+  const fieldStateRef = useRef<FieldTargetState>({
+    lastFocusedInput: null,
+    lastHoveredInput: null,
+  });
 
   useEffect(() => {
     let mounted = true;
@@ -35,29 +40,41 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
 
   useEffect(() => {
     const stopListening = listenForFieldInteractions(uiRoot, {
-      onField(field) {
+      onField(field, anchor) {
         try {
           // Only extract context after the user focuses or clicks an eligible field.
           setActiveField(field);
+          setAnchorElement(anchor ?? field);
           setContext(extractFieldContext(field));
+          setCopilotField(null);
         } catch {
           setActiveField(null);
+          setAnchorElement(null);
           setContext(null);
         }
       },
+      onFileField(field, anchor) {
+        setActiveField(field);
+        setAnchorElement(anchor ?? field);
+        setContext(extractFieldContext(field));
+        setCopilotField(null);
+      },
       onDismiss() {
         setActiveField(null);
+        setAnchorElement(null);
         setContext(null);
+        setCopilotField(null);
       },
-    });
+    }, fieldStateRef.current);
     return stopListening;
   }, [uiRoot]);
 
   useEffect(() => listenForShakeToAsk({
     uiRoot,
-    getActiveField: () => activeField,
+    fieldState: fieldStateRef.current,
     onAsk: (field) => {
       setActiveField(field);
+      setAnchorElement(field);
       setContext(extractFieldContext(field));
       setCopilotField(field);
     },
@@ -67,6 +84,7 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
     <>
       <FillItPopover
         field={activeField}
+        anchor={anchorElement}
         context={context}
         graph={graph}
         copilot={copilotField === activeField}
@@ -74,6 +92,7 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
         onCloseCopilot={() => setCopilotField(null)}
         onDismiss={() => {
           setActiveField(null);
+          setAnchorElement(null);
           setContext(null);
           setCopilotField(null);
         }}

@@ -35,4 +35,26 @@
 .vault-import-actions button { min-height: 28px; padding: 7px 10px; color: white; background: #536be2; border: 0; border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: 600; }
 .vault-import-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .vault-import-actions span { color: #72d6a5; font: 10px 'JetBrains Mono', monospace; }
-@media (max-width: 760px) { .vault-header { padding: 0 18px; } .vault-layout { grid-template-columns: 1fr; gap: 30px; padding: 28px 18px; } .vault-sidebar { border-right: 0; padding-right: 0; } .vault-grid { grid-template-columns: 1fr; } .vault-grid label:last-child { grid-column: auto; } }
+.vault-bridge { display: grid; place-items: center; padding: 32px; }
+.vault-bridge .vault-card { width: min(520px, 100%); }
+.vault-bridge h1 { margin: 0 0 12px; font-size: 24px; font-weight: 500; }
+.vault-bridge .vault-persona { margin-top: 8px; border-color: #30323c; }
+.vault-bridge input[type=file] { color: #b1b5c0; font-size: 11px; }
+.vault-bridge-panel { display: grid; grid-template-columns: 220px 1fr; gap: 24px; align-items: start; }
+.vault-bridge-qr-col { display: grid; justify-items: center; gap: 10px; text-align: center; }
+.vault-qr-canvas { width: 176px; height: 176px; border-radius: 10px; background: #fff; padding: 6px; }
+.vault-qr-placeholder { display: grid; place-items: center; width: 176px; height: 176px; padding: 14px; border: 1px dashed #3e4559; border-radius: 10px; color: #8b93a8; font-size: 11px; }
+.vault-bridge-btn-row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.vault-btn-secondary { min-height: 28px; padding: 6px 10px; color: #d6daea; background: #232734; border: 1px solid #353b4f; border-radius: 5px; cursor: pointer; font-size: 11px; }
+.vault-bridge-status { margin: 0; color: #72d6a5; font-size: 11px; line-height: 1.4; }
+.vault-checkbox-field { display: flex !important; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; background: #16181e; border: 1px solid #30323c; border-radius: 4px; cursor: pointer; }
+.vault-checkbox-field input { width: 16px !important; min-height: 16px !important; }
+.vault-file-row { display: grid !important; grid-template-columns: 42px 1fr auto !important; align-items: center; gap: 12px !important; padding: 10px 16px !important; }
+.vault-thumb { width: 42px; height: 42px; object-fit: cover; border-radius: 6px; border: 1px solid #30323c; }
+.vault-file-badge { display: grid; width: 42px; height: 42px; place-items: center; color: #aeb8ff; background: #222947; border-radius: 6px; font: 600 10px 'JetBrains Mono', monospace; }
+.vault-file-info { display: grid; gap: 3px; min-width: 0; }
+.vault-file-info b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vault-file-actions { display: flex; gap: 6px; }
+.vault-file-actions button { min-height: 26px; padding: 4px 9px; color: #dce0ec; background: #222634; border: 1px solid #34394c; border-radius: 4px; cursor: pointer; font-size: 10px; }
+.vault-file-actions button:disabled { color: #72d6a5; border-color: #244f3c; background: #152b22; cursor: default; }
+@media (max-width: 760px) { .vault-header { padding: 0 18px; } .vault-layout { grid-template-columns: 1fr; gap: 30px; padding: 28px 18px; } .vault-sidebar { border-right: 0; padding-right: 0; } .vault-grid { grid-template-columns: 1fr; } .vault-grid label:last-child { grid-column: auto; } .vault-bridge-panel { grid-template-columns: 1fr; } }

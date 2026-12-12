@@ -1,0 +1,4 @@
+# Root-level tooling artifacts. The extension has its own package and ignore rules.
+node_modules/
+package-lock.json
+package.json

@@ -1,4 +1,4 @@
-import type { FieldContext, FillableField } from '../../core/types';
+import type { FieldContext, FileConstraints, FillableField } from '../../core/types';
 
 const GEOMETRIC_CANDIDATES = [
   'label', 'legend', '[aria-label]', '[role="heading"]',
@@ -142,10 +142,34 @@ function getHelperAndErrorText(field: FillableField): { helperText: string[]; er
       }
     }
   }
+
   for (const candidate of Array.from(field.parentElement?.querySelectorAll<HTMLElement>('[role="alert"], .error, [class*="error" i]') ?? []).slice(0, 3)) {
     addUnique(errorText, candidate.innerText || candidate.textContent);
   }
   return { helperText, errorText };
+}
+
+function getFileConstraints(field: FillableField): FileConstraints | undefined {
+  if (field.tagName !== 'INPUT' || (field as HTMLInputElement).type !== 'file') return undefined;
+  const input = field as HTMLInputElement;
+  const fieldCopy = `${input.parentElement?.innerText ?? ''} ${input.closest('form, fieldset, section')?.textContent ?? ''}`;
+  const maxMatch = fieldCopy.match(/(?:max(?:imum)?\s*(?:file\s*)?size\s*[:=]?\s*)(\d+(?:\.\d+)?)\s*(kb|mb)/i);
+  const maxBytes = Number(input.getAttribute('data-max-size') ?? input.getAttribute('data-max-size-kb'));
+  const hintedMaxKB = maxMatch?.[1] && maxMatch[2]
+    ? Number(maxMatch[1]) * (maxMatch[2].toLowerCase() === 'mb' ? 1024 : 1)
+    : null;
+  const allowedFormats = input.accept.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
+  const hint = `${input.name} ${input.id} ${input.getAttribute('aria-label') ?? ''}`.toLowerCase();
+  const suggestedCategory = hint.includes('resume') || hint.includes('cv') ? 'Resume'
+    : hint.includes('photo') || hint.includes('avatar') ? 'Photo'
+      : hint.includes('portfolio') ? 'Portfolio' : 'Document';
+  return {
+    maxSizeKB: Number.isFinite(maxBytes) && maxBytes > 0
+      ? (input.getAttribute('data-max-size') ? maxBytes / 1024 : maxBytes)
+      : hintedMaxKB,
+    allowedFormats,
+    suggestedCategory,
+  };
 }
 
 /** Extract only labels and nearby page copy; input values are intentionally never read. */
@@ -164,5 +188,6 @@ export function extractFieldContext(field: FillableField): FieldContext {
     ...helperAndError,
     pageTitle: cleanText(field.ownerDocument.title),
     pageCompany: cleanText(field.ownerDocument.querySelector('meta[property="og:site_name"], meta[name="application-name"]')?.getAttribute('content')),
+    fileConstraints: getFileConstraints(field),
   };
 }

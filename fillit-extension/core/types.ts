@@ -20,6 +20,31 @@ export interface FieldContext {
   errorText: string[];
   pageTitle: string;
   pageCompany: string;
+  fileConstraints?: FileConstraints;
+}
+
+export interface FileConstraints {
+  maxSizeKB: number | null;
+  allowedFormats: string[];
+  suggestedCategory: string;
+}
+
+export interface VaultDocument {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl: string;
+  category: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MutatedFileResult {
+  file: File;
+  originalSize: number;
+  finalSize: number;
+  operations: string[];
 }
 
 export type AiProvider = 'gemini' | 'groq' | 'local';
@@ -113,10 +138,73 @@ export interface LearnedField {
 export interface KnowledgeGraph {
   version: number;
   updatedAt: number;
+  isUserModified: boolean;
   activePersonaId: PersonaId;
   personas: Persona[];
   projects: ProjectItem[];
   learnedFields: LearnedField[];
+}
+
+export type BridgeMode = 'auto' | 'cloud' | 'lan';
+
+export interface BridgeConfig {
+  mode: BridgeMode;
+  cloudRelayUrl: string;
+  lanRelayUrl: string;
+  autoDownload: boolean;
+}
+
+export type BridgeConnectionState =
+  | 'idle'
+  | 'connecting'
+  | 'waiting'
+  | 'peer_connected'
+  | 'receiving'
+  | 'reconnecting'
+  | 'error';
+
+export interface BridgeSessionState {
+  sessionId: string;
+  keyBase64: string;
+  relayUrl: string;
+  bridgeUrl: string;
+  transportMode: 'cloud' | 'lan' | 'unconfigured';
+  connectionState: BridgeConnectionState;
+  peerConnected: boolean;
+  transferProgress: number;
+  activeFileName: string;
+  lastError: string;
+  updatedAt: number;
+}
+
+export interface ReceivedFileMeta {
+  id: string;
+  transferId: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  lastModified: number;
+  createdAt: number;
+  savedToVault: boolean;
+}
+
+export interface VaultFileMeta {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  category: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SerializedBridgeFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  lastModified: number;
+  base64: string;
 }
 
 export type MessageType =
@@ -126,7 +214,24 @@ export type MessageType =
   | 'GET_GRAPH'
   | 'ASK_AI_COPILOT'
   | 'GENERATE_TEXTAREA_DRAFTS'
-  | 'PARSE_RESUME_TEXT';
+  | 'PARSE_RESUME_TEXT'
+  | 'GET_BRIDGE_STATE'
+  | 'START_BRIDGE_SESSION'
+  | 'RESET_BRIDGE_SESSION'
+  | 'GET_BRIDGE_CONFIG'
+  | 'SET_BRIDGE_CONFIG'
+  | 'LIST_BRIDGE_FILES'
+  | 'GET_BRIDGE_FILE_DATA'
+  | 'DELETE_RECEIVED_FILE'
+  | 'SAVE_RECEIVED_TO_VAULT'
+  | 'DOWNLOAD_RECEIVED_FILE'
+  | 'SAVE_VAULT_FILE'
+  | 'DELETE_VAULT_FILE'
+  | 'OPEN_VAULT'
+  | 'NOTIFY_FILES_CHANGED'
+  | 'OFFSCREEN_CREATE_BLOB_URL'
+  | 'BRIDGE_STATE_CHANGED'
+  | 'RECEIVED_FILES_CHANGED';
 
 export interface SaveLearnedFieldMessage {
   type: 'SAVE_LEARNED_FIELD';
@@ -147,6 +252,19 @@ export interface RuntimeMessage {
   draft?: string;
   refinement?: 'Shorter' | 'More Technical' | 'Formal';
   resumeText?: string;
+  bridgeConfig?: Partial<BridgeConfig>;
+  bridgeState?: BridgeSessionState;
+  fileSource?: 'received' | 'vault';
+  fileId?: string;
+  filePayload?: {
+    id?: string;
+    name: string;
+    mimeType: string;
+    size: number;
+    category?: string;
+    lastModified?: number;
+    base64: string;
+  };
 }
 
 export interface SuggestionOption {
