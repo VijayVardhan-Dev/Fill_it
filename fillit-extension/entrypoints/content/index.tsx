@@ -1,13 +1,12 @@
 import './style.css';
 import ReactDOM from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
-import type { FieldContext, FillableField } from '../../core/types';
-import type { KnowledgeGraph } from '../../core/types';
+import type { FieldContext, FillableField, KnowledgeGraph, VaultLockStatus } from '../../core/types';
 import { extractFieldContext } from './contextExtractor';
 import { listenForFieldInteractions, type FieldTargetState } from './domListener';
 import { FillItPopover } from './components/FillItPopover';
 import { SilentLearnToast } from './components/SilentLearnToast';
-import { getGraphSnapshot, sendGraphMessage, subscribeToGraph } from '../../core/storageBridge';
+import { getGraphSnapshot, sendGraphMessage, sendRuntimeMessage, subscribeToGraph, subscribeToVaultStatus } from '../../core/storageBridge';
 import { watchSilentLearning } from './silentLearner';
 import { listenForShakeToAsk } from './shakeDetector';
 
@@ -16,6 +15,7 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
   const [anchorElement, setAnchorElement] = useState<HTMLElement | null>(null);
   const [context, setContext] = useState<FieldContext | null>(null);
   const [graph, setGraph] = useState<KnowledgeGraph | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultLockStatus>({ enabled: false, locked: false });
   const [learnCandidate, setLearnCandidate] = useState<{ field: FillableField; label: string; value: string } | null>(null);
   const [copilotField, setCopilotField] = useState<FillableField | null>(null);
   const fieldStateRef = useRef<FieldTargetState>({
@@ -25,13 +25,33 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
 
   useEffect(() => {
     let mounted = true;
-    void getGraphSnapshot().then((snapshot) => {
-      if (mounted && snapshot) setGraph(snapshot);
+    void sendRuntimeMessage<VaultLockStatus>({ type: 'GET_VAULT_STATUS' }).then((status) => {
+      if (mounted && status) setVaultStatus(status);
     });
-    return () => { mounted = false; };
+    void getGraphSnapshot().then((snapshot) => {
+      if (mounted) setGraph(snapshot);
+    });
+    const unsubGraph = subscribeToGraph((snapshot) => {
+      if (mounted) setGraph(snapshot);
+    });
+    const unsubVault = subscribeToVaultStatus((status) => {
+      if (!mounted) return;
+      setVaultStatus(status);
+      if (status.locked) {
+        setGraph(null);
+        setLearnCandidate(null);
+      } else {
+        void getGraphSnapshot().then((snapshot) => {
+          if (mounted) setGraph(snapshot);
+        });
+      }
+    });
+    return () => {
+      mounted = false;
+      unsubGraph();
+      unsubVault();
+    };
   }, []);
-
-  useEffect(() => subscribeToGraph(setGraph), []);
 
   useEffect(() => {
     if (!graph) return;
@@ -81,6 +101,7 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
         anchor={anchorElement}
         context={context}
         graph={graph}
+        vaultLocked={vaultStatus.locked}
         copilot={copilotField === activeField}
         onOpenCopilot={() => activeField && setCopilotField(activeField)}
         onCloseCopilot={() => setCopilotField(null)}

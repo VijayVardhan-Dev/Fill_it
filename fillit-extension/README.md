@@ -20,4 +20,11 @@ The first Knowledge Vault visit creates four fictional binary demo assets (two P
 
 For phone-to-laptop transfer, focus a file input (or open **Receive from Phone** in the Popup / Knowledge Vault) and scan the QR code from a phone on the **same Wi-Fi network**. Run `npm run dev` (or `npm run relay` for production builds) to host the local LAN relay; the phone encrypts files end-to-end with the key in the URL fragment before sending.
 
-The sandbox includes the form and file-mutator tests. Run `npm run compile` for type-checking and `npm run build` for a production extension bundle.
+The sandbox includes the form and file-mutator tests. Run `npm run compile` for type-checking, `npm test` for unit tests, `npm run build` for a production bundle, and `npm run zip` for the Chrome Web Store `.zip` package.
+
+## Privacy, Encryption & Manifest V3 Compliance
+
+- **Local-First & Encrypted at Rest**: All Knowledge Vault profiles, learned fields, API keys, and stored documents stay locally on your device. Enabling a Vault PIN/passphrase encrypts local storage and IndexedDB records with PBKDF2-SHA256 + AES-256-GCM, holding the active session key strictly in RAM (`chrome.storage.session`) until browser restart.
+- **Password-Protected `.fillit` Backups**: Vault exports are encrypted end-to-end with a user-chosen password before download.
+- **bfcache & Minimal Permissions**: Content scripts register no `unload`/`beforeunload` listeners and open no persistent WebSockets directly, preserving Chrome's Back/Forward Cache. Permissions are limited to `storage`, `tabs`, `activeTab`, `downloads`, and `offscreen`.
+- **Opt-In AI Providers**: Live AI requests are disabled by default and only sent to Gemini/Groq if you explicitly supply an API key.

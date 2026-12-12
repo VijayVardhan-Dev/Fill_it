@@ -1,5 +1,13 @@
-import type { AiConfig, BridgeConfig, BridgeSessionState, KnowledgeGraph, RuntimeMessage } from './types';
+import type { AiConfig, BridgeConfig, BridgeSessionState, KnowledgeGraph, RuntimeMessage, VaultLockStatus } from './types';
 import { normalizeRelayUrl } from './pipeBridge.ts';
+import { decryptJsonWithKey, encryptJsonWithKey, isEncryptedEnvelope } from './vaultCrypto.ts';
+import {
+  getActiveVaultKey,
+  getVaultLockStatus,
+  readVaultLockMeta,
+  VAULT_LOCK_KEY,
+  VAULT_STATE_PULSE_KEY,
+} from './vaultSession.ts';
 
 export const STORAGE_KEY = 'fillit_knowledge_graph';
 export const BACKUP_STORAGE_KEY = 'fillit_knowledge_graph_backup';
@@ -64,7 +72,48 @@ function writeLocalStorageGraph(snapshot: KnowledgeGraph): void {
   }
 }
 
+export function clearPlaintextLocalStorage(): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return;
+    globalThis.localStorage.removeItem(BACKUP_STORAGE_KEY);
+    globalThis.localStorage.removeItem(STORAGE_KEY);
+    globalThis.localStorage.removeItem(AI_CONFIG_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
 async function getStoredGraph(): Promise<KnowledgeGraph | null> {
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) {
+      // Content scripts cannot access browser.storage.session directly; ask background if unlocked.
+      if (typeof browser !== 'undefined' && browser.runtime?.sendMessage && !hasSessionAccess()) {
+        try {
+          return normalizeGraph(await browser.runtime.sendMessage({ type: 'GET_GRAPH' }));
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+    if (hasExtensionStorage()) {
+      try {
+        const result = await browser.storage.local.get(STORAGE_KEY);
+        const raw = result[STORAGE_KEY];
+        if (isEncryptedEnvelope(raw)) {
+          return normalizeGraph(await decryptJsonWithKey<KnowledgeGraph>(key, raw, 'fillit-graph'));
+        }
+        return normalizeGraph(raw);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
   const localGraph = newestGraph(getLocalGraphCopies());
   let extensionGraph: KnowledgeGraph | null = null;
   if (hasExtensionStorage()) {
@@ -92,6 +141,14 @@ async function getStoredGraph(): Promise<KnowledgeGraph | null> {
   return winner;
 }
 
+function hasSessionAccess(): boolean {
+  try {
+    return typeof browser !== 'undefined' && Boolean((browser.storage as unknown as { session?: unknown })?.session);
+  } catch {
+    return false;
+  }
+}
+
 function getFallbackAiConfig(): AiConfig | null {
   try {
     const raw = globalThis.localStorage?.getItem(AI_CONFIG_KEY);
@@ -103,6 +160,27 @@ function getFallbackAiConfig(): AiConfig | null {
 
 export async function getAiConfig(): Promise<AiConfig> {
   const fallback: AiConfig = { provider: 'local', apiKey: '', model: 'gemini-2.0-flash' };
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) return fallback;
+    if (hasExtensionStorage()) {
+      try {
+        const result = await browser.storage.local.get(AI_CONFIG_KEY);
+        const raw = result[AI_CONFIG_KEY];
+        if (isEncryptedEnvelope(raw)) {
+          const decrypted = await decryptJsonWithKey<Partial<AiConfig>>(key, raw, 'fillit-ai-config');
+          return { ...fallback, ...decrypted };
+        }
+        return { ...fallback, ...(raw as Partial<AiConfig> | undefined) };
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+
   if (hasExtensionStorage()) {
     try {
       const result = await browser.storage.local.get(AI_CONFIG_KEY);
@@ -116,6 +194,18 @@ export async function getAiConfig(): Promise<AiConfig> {
 
 export async function setAiConfig(config: AiConfig): Promise<void> {
   const snapshot = { ...config };
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) throw new Error('Vault is locked. Unlock it before changing AI settings.');
+    if (hasExtensionStorage()) {
+      const envelope = await encryptJsonWithKey(key, snapshot, 'fillit-ai-config');
+      await browser.storage.local.set({ [AI_CONFIG_KEY]: envelope });
+    }
+    return;
+  }
+
   if (hasExtensionStorage()) {
     try {
       await browser.storage.local.set({ [AI_CONFIG_KEY]: snapshot });
@@ -137,6 +227,18 @@ export async function setStoredGraph(graph: KnowledgeGraph): Promise<void> {
     updatedAt: graph.updatedAt || Date.now(),
     isUserModified: graph.isUserModified ?? false,
   };
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) throw new Error('Vault is locked. Unlock it before saving profile changes.');
+    if (hasExtensionStorage()) {
+      const envelope = await encryptJsonWithKey(key, snapshot, 'fillit-graph');
+      await browser.storage.local.set({ [STORAGE_KEY]: envelope });
+    }
+    return;
+  }
+
   if (hasExtensionStorage()) {
     try {
       await browser.storage.local.set({ [STORAGE_KEY]: snapshot });
@@ -160,10 +262,21 @@ export async function getGraphSnapshot(): Promise<KnowledgeGraph | null> {
   return getStoredGraph();
 }
 
-export function subscribeToGraph(callback: (graph: KnowledgeGraph) => void): () => void {
+export function subscribeToGraph(callback: (graph: KnowledgeGraph | null) => void): () => void {
   const listener: StorageListener = (changes) => {
-    const normalized = normalizeGraph(changes[STORAGE_KEY]?.newValue);
-    if (normalized) callback(normalized);
+    if (changes[STORAGE_KEY]) {
+      const raw = changes[STORAGE_KEY].newValue;
+      const normalized = normalizeGraph(raw);
+      if (normalized) {
+        callback(normalized);
+      } else {
+        void getStoredGraph().then(callback);
+      }
+      return;
+    }
+    if (changes[VAULT_LOCK_KEY] || changes[VAULT_STATE_PULSE_KEY]) {
+      void getStoredGraph().then(callback);
+    }
   };
   const onStorage = (event: StorageEvent) => {
     if (event.key !== BACKUP_STORAGE_KEY && event.key !== STORAGE_KEY) return;
@@ -288,6 +401,13 @@ export async function sendRuntimeMessage<T = unknown>(message: RuntimeMessage): 
   return null;
 }
 
+export async function sendRuntimeMessageStrict<T = unknown>(message: RuntimeMessage): Promise<T> {
+  if (typeof browser === 'undefined' || !browser.runtime?.sendMessage) {
+    throw new Error('Extension runtime is unavailable.');
+  }
+  return await browser.runtime.sendMessage(message) as T;
+}
+
 export function subscribeToBridgeStorage(callbacks: {
   onState?(state: BridgeSessionState): void;
   onFilesChanged?(): void;
@@ -345,6 +465,44 @@ export function subscribeToBridgeStorage(callbacks: {
   }
   return () => {
     if (subscribed) browser.storage.onChanged.removeListener(listener);
+    if (msgSubscribed) browser.runtime.onMessage.removeListener(onRuntimeMsg);
+  };
+}
+
+export function subscribeToVaultStatus(callback: (status: VaultLockStatus) => void): () => void {
+  const emit = () => {
+    void getVaultLockStatus().then(callback);
+  };
+  const listener: StorageListener = (changes) => {
+    if (changes[VAULT_LOCK_KEY] || changes[VAULT_STATE_PULSE_KEY]) {
+      emit();
+    }
+  };
+  let storageSubscribed = false;
+  if (hasExtensionStorage()) {
+    try {
+      browser.storage.onChanged.addListener(listener);
+      storageSubscribed = true;
+    } catch {
+      // Ignore
+    }
+  }
+  const onRuntimeMsg = (msg: RuntimeMessage) => {
+    if (msg?.type === 'VAULT_STATUS_CHANGED') {
+      emit();
+    }
+  };
+  let msgSubscribed = false;
+  if (typeof browser !== 'undefined' && browser.runtime?.onMessage) {
+    try {
+      browser.runtime.onMessage.addListener(onRuntimeMsg);
+      msgSubscribed = true;
+    } catch {
+      // Ignore
+    }
+  }
+  return () => {
+    if (storageSubscribed) browser.storage.onChanged.removeListener(listener);
     if (msgSubscribed) browser.runtime.onMessage.removeListener(onRuntimeMsg);
   };
 }

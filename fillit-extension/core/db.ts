@@ -1,8 +1,10 @@
 import Dexie, { type Table } from 'dexie';
 import { createUuid } from './aesGcm';
 import { mockPersonas } from './mockKnowledgeGraph';
-import { getGraphSnapshot, setStoredGraph } from './storageBridge';
-import type { KnowledgeGraph, LearnedField, Persona, ProjectItem } from './types';
+import { clearPlaintextLocalStorage, getGraphSnapshot, setStoredGraph } from './storageBridge';
+import { decryptJsonWithKey, encryptJsonWithKey } from './vaultCrypto';
+import { getActiveVaultKey, readVaultLockMeta } from './vaultSession';
+import type { EncryptedEnvelope, KnowledgeGraph, LearnedField, Persona, ProjectItem } from './types';
 
 export interface StoredVaultDocument {
   id: string;
@@ -12,6 +14,7 @@ export interface StoredVaultDocument {
   category: string;
   createdAt: number;
   updatedAt: number;
+  encrypted?: boolean;
   blob: Blob;
 }
 
@@ -24,7 +27,14 @@ export interface StoredReceivedFile {
   lastModified: number;
   createdAt: number;
   savedToVault: boolean;
+  encrypted?: boolean;
   blob: Blob;
+}
+
+export interface StoredEncryptedGraph {
+  id: 'root';
+  envelope: EncryptedEnvelope;
+  updatedAt: number;
 }
 
 export class FillItDatabase extends Dexie {
@@ -34,6 +44,7 @@ export class FillItDatabase extends Dexie {
   graphMeta!: Table<GraphMeta, string>;
   vaultDocuments!: Table<StoredVaultDocument, string>;
   receivedFiles!: Table<StoredReceivedFile, string>;
+  encryptedGraphs!: Table<StoredEncryptedGraph, string>;
 
   constructor() {
     super('FillItKnowledgeGraph');
@@ -50,6 +61,15 @@ export class FillItDatabase extends Dexie {
       graphMeta: 'id',
       vaultDocuments: 'id, category, updatedAt',
       receivedFiles: 'id, createdAt, savedToVault',
+    });
+    this.version(4).stores({
+      personas: 'id',
+      projects: 'id',
+      learnedFields: 'id, personaId, label',
+      graphMeta: 'id',
+      vaultDocuments: 'id, category, updatedAt',
+      receivedFiles: 'id, createdAt, savedToVault',
+      encryptedGraphs: 'id',
     });
   }
 }
@@ -97,7 +117,41 @@ export function createDefaultGraph(): KnowledgeGraph {
   };
 }
 
-export async function readGraph(): Promise<KnowledgeGraph> {
+export async function readGraph(): Promise<KnowledgeGraph | null> {
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) return null;
+
+    const [encryptedRow, externalGraph] = await Promise.all([
+      db.encryptedGraphs.get('root'),
+      getGraphSnapshot(),
+    ]);
+    let dbGraph: KnowledgeGraph | null = null;
+    if (encryptedRow) {
+      try {
+        dbGraph = await decryptJsonWithKey<KnowledgeGraph>(key, encryptedRow.envelope, 'fillit-graph');
+      } catch {
+        dbGraph = null;
+      }
+    }
+    if (!dbGraph) {
+      const graph = externalGraph ?? createDefaultGraph();
+      await writeLocalDbEncrypted(graph, key);
+      if (!externalGraph) await setStoredGraph(graph);
+      return graph;
+    }
+    if (externalGraph && externalGraph.updatedAt > dbGraph.updatedAt) {
+      await writeLocalDbEncrypted(externalGraph, key);
+      return externalGraph;
+    }
+    if (dbGraph.updatedAt > (externalGraph?.updatedAt ?? 0)) {
+      await setStoredGraph(dbGraph);
+    }
+    return dbGraph;
+  }
+
   const [personas, projects, learnedFields, meta, externalGraph] = await Promise.all([
     db.personas.toArray(),
     db.projects.toArray(),
@@ -133,22 +187,42 @@ export async function readGraph(): Promise<KnowledgeGraph> {
   return localGraph;
 }
 
+async function writeLocalDbEncrypted(snapshot: KnowledgeGraph, key: CryptoKey): Promise<void> {
+  const envelope = await encryptJsonWithKey(key, snapshot, 'fillit-graph');
+  await db.transaction(
+    'rw',
+    [db.personas, db.projects, db.learnedFields, db.graphMeta, db.encryptedGraphs],
+    async () => {
+      await db.personas.clear();
+      await db.projects.clear();
+      await db.learnedFields.clear();
+      await db.graphMeta.clear();
+      await db.encryptedGraphs.put({ id: 'root', envelope, updatedAt: snapshot.updatedAt });
+    },
+  );
+}
+
 async function writeLocalDb(snapshot: KnowledgeGraph): Promise<void> {
-  await db.transaction('rw', db.personas, db.projects, db.learnedFields, db.graphMeta, async () => {
-    await db.personas.clear();
-    await db.projects.clear();
-    await db.learnedFields.clear();
-    await db.personas.bulkPut(snapshot.personas);
-    await db.projects.bulkPut(snapshot.projects);
-    await db.learnedFields.bulkPut(snapshot.learnedFields);
-    await db.graphMeta.put({
-      id: 'root',
-      version: snapshot.version,
-      updatedAt: snapshot.updatedAt,
-      isUserModified: snapshot.isUserModified,
-      activePersonaId: snapshot.activePersonaId,
-    });
-  });
+  await db.transaction(
+    'rw',
+    [db.personas, db.projects, db.learnedFields, db.graphMeta, db.encryptedGraphs],
+    async () => {
+      await db.encryptedGraphs.clear();
+      await db.personas.clear();
+      await db.projects.clear();
+      await db.learnedFields.clear();
+      await db.personas.bulkPut(snapshot.personas);
+      await db.projects.bulkPut(snapshot.projects);
+      await db.learnedFields.bulkPut(snapshot.learnedFields);
+      await db.graphMeta.put({
+        id: 'root',
+        version: snapshot.version,
+        updatedAt: snapshot.updatedAt,
+        isUserModified: snapshot.isUserModified,
+        activePersonaId: snapshot.activePersonaId,
+      });
+    },
+  );
 }
 
 export async function writeGraph(graph: KnowledgeGraph): Promise<void> {
@@ -157,16 +231,26 @@ export async function writeGraph(graph: KnowledgeGraph): Promise<void> {
     updatedAt: graph.updatedAt || Date.now(),
     isUserModified: graph.isUserModified ?? false,
   };
+  const lockMeta = await readVaultLockMeta();
+  if (lockMeta?.enabled) {
+    clearPlaintextLocalStorage();
+    const key = await getActiveVaultKey();
+    if (!key) throw new Error('Vault is locked. Unlock it before saving profile changes.');
+    await writeLocalDbEncrypted(snapshot, key);
+    await setStoredGraph(snapshot);
+    return;
+  }
   await writeLocalDb(snapshot);
   await setStoredGraph(snapshot);
 }
 
-export async function syncGraph(): Promise<KnowledgeGraph> {
+export async function syncGraph(): Promise<KnowledgeGraph | null> {
   return readGraph();
 }
 
-export async function saveLearnedField(field: Omit<LearnedField, 'id' | 'createdAt' | 'updatedAt'>): Promise<KnowledgeGraph> {
+export async function saveLearnedField(field: Omit<LearnedField, 'id' | 'createdAt' | 'updatedAt'>): Promise<KnowledgeGraph | null> {
   const graph = await readGraph();
+  if (!graph) throw new Error('Vault is locked. Unlock it before saving learned fields.');
   const now = Date.now();
   const existing = graph.learnedFields.find((item) => item.personaId === field.personaId && item.label.toLowerCase() === field.label.toLowerCase());
   const learned: LearnedField = {

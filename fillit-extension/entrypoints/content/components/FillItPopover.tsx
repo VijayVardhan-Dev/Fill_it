@@ -25,6 +25,7 @@ interface FillItPopoverProps {
   anchor?: HTMLElement | null;
   context: FieldContext | null;
   graph: KnowledgeGraph | null;
+  vaultLocked?: boolean;
   onDismiss(): void;
   copilot?: boolean;
   onOpenCopilot?(): void;
@@ -80,7 +81,7 @@ function formatBridgeStatus(state: BridgeSessionState | null): string {
   return 'Waiting for scan…';
 }
 
-export function FillItPopover({ field, anchor, context, graph, onDismiss, copilot = false, onOpenCopilot, onCloseCopilot }: FillItPopoverProps) {
+export function FillItPopover({ field, anchor, context, graph, vaultLocked = false, onDismiss, copilot = false, onOpenCopilot, onCloseCopilot }: FillItPopoverProps) {
   const popupRef = useRef<HTMLDivElement>(null);
   const [personaId, setPersonaId] = useState<PersonaId>(graph?.activePersonaId || 'developer');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -95,6 +96,15 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
   const [bridgeState, setBridgeState] = useState<BridgeSessionState | null>(null);
   const [fileStatus, setFileStatus] = useState('');
   const [copiedBridgeUrl, setCopiedBridgeUrl] = useState(false);
+  const [previewData, setPreviewData] = useState<{
+    id: string;
+    name: string;
+    mimeType: string;
+    size: number;
+    url: string;
+    loadFailed?: boolean;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const qrRef = useRef<HTMLCanvasElement>(null);
   const dismissTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -133,7 +143,7 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
   }, []);
 
-  // Reset text/AI state when target field or persona changes, without destroying file bridge session.
+  // Reset text/AI/preview state when target field or persona changes, without destroying file bridge session.
   useEffect(() => {
     if (dismissTimerRef.current !== null) {
       window.clearTimeout(dismissTimerRef.current);
@@ -145,7 +155,16 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
     setDrafts([]);
     setAiError('');
     setRefinement(undefined);
+    setPreviewData(null);
+    setPreviewLoading(false);
   }, [field, context, personaId]);
+
+  useEffect(() => {
+    const url = previewData?.url;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [previewData?.url]);
 
   useEffect(() => {
     if (!isFileField) {
@@ -187,7 +206,7 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
   }, [isFileField, field]);
 
   useEffect(() => {
-    if (!isFileField || !bridgeState?.bridgeUrl || !qrRef.current) return;
+    if (!isFileField || previewData || !bridgeState?.bridgeUrl || !qrRef.current) return;
     let active = true;
     const canvas = qrRef.current;
     const url = bridgeState.bridgeUrl;
@@ -202,7 +221,36 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
     return () => {
       active = false;
     };
-  }, [isFileField, bridgeState?.bridgeUrl]);
+  }, [isFileField, previewData, bridgeState?.bridgeUrl]);
+
+  async function openBridgePreview(file: ReceivedFileMeta): Promise<void> {
+    setPreviewLoading(true);
+    setFileStatus('');
+    try {
+      const serialized = await sendRuntimeMessage<SerializedBridgeFile>({
+        type: 'GET_BRIDGE_FILE_DATA',
+        fileSource: 'received',
+        fileId: file.id,
+      });
+      if (!serialized) throw new Error('Could not load file for preview.');
+      const bytes = base64ToBytes(serialized.base64);
+      const blob = new Blob([new Uint8Array(bytes)], {
+        type: serialized.mimeType || 'application/octet-stream',
+      });
+      const url = URL.createObjectURL(blob);
+      setPreviewData({
+        id: file.id,
+        name: serialized.name,
+        mimeType: serialized.mimeType || file.mimeType,
+        size: file.size,
+        url,
+      });
+    } catch (error) {
+      setFileStatus(error instanceof Error ? error.message : 'Preview unavailable.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
 
   async function fillBridgeFile(sourceType: 'received' | 'vault', id: string): Promise<void> {
     if (!isFileField || !field) return;
@@ -313,7 +361,7 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
   }, [isRightDockMode, positionTarget, context?.isDropdownField, copilot]);
 
   useEffect(() => {
-    if (!field || (!suggestions.length && !isFileField && !copilot)) return;
+    if (!field || (!suggestions.length && !isFileField && !copilot && !vaultLocked)) return;
 
     const onKeyDown = (event: Event) => {
       const keyboardEvent = event as KeyboardEvent;
@@ -349,7 +397,35 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
     else setFillError('This control could not accept that value.');
   }
 
-  if (!field || !context || !graph || !persona || !field.isConnected) return null;
+  if (!field || !context || !field.isConnected) return null;
+
+  if (vaultLocked) {
+    return (
+      <section aria-label="FillIt Vault locked" className="fillit-wheel-dock">
+        <button
+          type="button"
+          className="fillit-wheel-pill fillit-wheel-pill--center fillit-wheel-pill--empty"
+          onMouseDown={preventFocusSteal}
+          onClick={() => void sendRuntimeMessage({ type: 'OPEN_VAULT' })}
+          title="Open FillIt Knowledge Vault to unlock"
+        >
+          <span>Vault locked · Unlock</span>
+        </button>
+        <div className="fillit-wheel-controls">
+          <button
+            type="button"
+            className="fillit-wheel-esc"
+            onMouseDown={preventFocusSteal}
+            onClick={onDismiss}
+          >
+            esc
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!graph || !persona) return null;
 
   const stepSuggestion = (delta: number) => {
     if (!suggestions.length) return;
@@ -360,43 +436,110 @@ export function FillItPopover({ field, anchor, context, graph, onDismiss, copilo
     const latestReceived = receivedFiles[0];
     return (
       <section aria-label="FillIt phone file bridge" className="fillit-wheel-dock">
-        {latestReceived && (
-          <button
-            type="button"
-            className="fillit-wheel-pill fillit-wheel-pill--near fillit-wheel-pill--above fillit-wheel-qr-fill"
-            onMouseDown={preventFocusSteal}
-            onClick={() => void fillBridgeFile('received', latestReceived.id)}
-            title={`Fill ${latestReceived.name} (${Math.max(1, Math.round(latestReceived.size / 1024))} KB)`}
-          >
-            <span>Fill · {latestReceived.name}</span>
-          </button>
+        {latestReceived && !previewData && (
+          <div className="fillit-wheel-qr-top">
+            <button
+              type="button"
+              className="fillit-wheel-pill fillit-wheel-pill--near fillit-wheel-pill--above fillit-wheel-qr-fill"
+              onMouseDown={preventFocusSteal}
+              onClick={() => void fillBridgeFile('received', latestReceived.id)}
+              title={`Fill ${latestReceived.name} (${Math.max(1, Math.round(latestReceived.size / 1024))} KB)`}
+            >
+              <span>Fill · {latestReceived.name}</span>
+            </button>
+            <button
+              type="button"
+              className="fillit-wheel-pill-btn"
+              onMouseDown={preventFocusSteal}
+              disabled={previewLoading}
+              onClick={() => void openBridgePreview(latestReceived)}
+              title={`Preview ${latestReceived.name}`}
+            >
+              {previewLoading ? '…' : 'Preview'}
+            </button>
+          </div>
         )}
 
-        <div className="fillit-wheel-qr-card">
-          {bridgeState?.bridgeUrl ? (
-            <>
-              <div className="fillit-wheel-qr-frame">
-                <canvas ref={qrRef} aria-label="QR code for same-network phone file transfer" />
-              </div>
-              <p className="fillit-wheel-qr-title">Scan with phone</p>
-              <p className="fillit-wheel-qr-prompt">Both devices must be on the same Wi-Fi</p>
-              <p role="status" className="fillit-wheel-qr-status">
-                <span
-                  className={`fillit-wheel-qr-dot ${bridgeState.peerConnected ? 'fillit-wheel-qr-dot--ready' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{fileStatus || formatBridgeStatus(bridgeState)}</span>
-              </p>
-            </>
-          ) : (
-            <div className="fillit-wheel-qr-empty">
-              <p className="fillit-wheel-qr-title">Same Wi-Fi required</p>
-              <p className="fillit-wheel-qr-prompt">
-                {bridgeState?.lastError || 'Run npm run relay (or npm run dev) with both devices on the same Wi-Fi.'}
-              </p>
+        {previewData ? (
+          <div className="fillit-wheel-preview-card" role="region" aria-label={`Preview ${previewData.name}`}>
+            <div className="fillit-wheel-preview-head">
+              <strong title={previewData.name}>{previewData.name}</strong>
+              <small>{Math.max(1, Math.round(previewData.size / 1024))} KB</small>
             </div>
-          )}
-        </div>
+            <div className="fillit-wheel-preview-stage">
+              {previewData.mimeType.startsWith('image/') && !previewData.loadFailed ? (
+                <img
+                  src={previewData.url}
+                  alt={previewData.name}
+                  onError={() => setPreviewData((prev) => prev ? { ...prev, loadFailed: true } : null)}
+                />
+              ) : previewData.mimeType === 'application/pdf' && !previewData.loadFailed ? (
+                <iframe
+                  src={previewData.url}
+                  title={previewData.name}
+                  onError={() => setPreviewData((prev) => prev ? { ...prev, loadFailed: true } : null)}
+                />
+              ) : (
+                <div className="fillit-wheel-preview-fallback">
+                  <span>{previewData.name.split('.').pop()?.toUpperCase().slice(0, 5) || 'FILE'}</span>
+                  <p>
+                    {previewData.loadFailed
+                      ? 'Preview blocked on this site. Open FillIt popup or Vault to view.'
+                      : 'Ready to attach'}
+                  </p>
+                </div>
+              )}
+            </div>
+            <div className="fillit-wheel-preview-actions">
+              <button
+                type="button"
+                className="fillit-wheel-preview-primary"
+                onMouseDown={preventFocusSteal}
+                onClick={() => {
+                  const id = previewData.id;
+                  setPreviewData(null);
+                  void fillBridgeFile('received', id);
+                }}
+              >
+                Fill into form
+              </button>
+              <button
+                type="button"
+                className="fillit-wheel-pill-btn"
+                onMouseDown={preventFocusSteal}
+                onClick={() => setPreviewData(null)}
+              >
+                Back
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="fillit-wheel-qr-card">
+            {bridgeState?.bridgeUrl ? (
+              <>
+                <div className="fillit-wheel-qr-frame">
+                  <canvas ref={qrRef} aria-label="QR code for same-network phone file transfer" />
+                </div>
+                <p className="fillit-wheel-qr-title">Scan with phone</p>
+                <p className="fillit-wheel-qr-prompt">Both devices must be on the same Wi-Fi</p>
+                <p role="status" className="fillit-wheel-qr-status">
+                  <span
+                    className={`fillit-wheel-qr-dot ${bridgeState.peerConnected ? 'fillit-wheel-qr-dot--ready' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{fileStatus || formatBridgeStatus(bridgeState)}</span>
+                </p>
+              </>
+            ) : (
+              <div className="fillit-wheel-qr-empty">
+                <p className="fillit-wheel-qr-title">Same Wi-Fi required</p>
+                <p className="fillit-wheel-qr-prompt">
+                  {bridgeState?.lastError || 'Run npm run relay (or npm run dev) with both devices on the same Wi-Fi.'}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="fillit-wheel-controls">
           <button

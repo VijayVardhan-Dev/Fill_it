@@ -28,6 +28,7 @@ import {
   RECEIVED_FILES_PULSE_KEY,
   setBridgeConfig,
 } from './storageBridge';
+import { getVaultLockStatus } from './vaultSession';
 import type {
   BridgeConfig,
   BridgeConnectionState,
@@ -131,6 +132,50 @@ export class BackgroundBridgeManager {
     return this.credentials;
   }
 
+  private async discoverLocalRelayOrigin(): Promise<{ qrRelayUrl: string; connectRelayUrl: string } | null> {
+    for (const port of [3000, 3001]) {
+      const loopback = `http://127.0.0.1:${port}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      try {
+        const res = await fetch(`${loopback}/health`, { signal: controller.signal, cache: 'no-store' });
+        if (!res.ok) continue;
+        const data = await res.json() as { ok?: boolean; service?: string; lanOrigin?: string };
+        if (data?.ok && data.service === 'fillit-bridge-relay' && data.lanOrigin) {
+          return { qrRelayUrl: data.lanOrigin.replace(/\/+$/, ''), connectRelayUrl: loopback };
+        }
+      } catch {
+        // Port not listening
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
+  }
+
+  private async resolveTargetAsync(config: BridgeConfig, creds: StoredCredentials): Promise<{
+    transportMode: 'lan' | 'unconfigured';
+    qrRelayUrl: string;
+    connectRelayUrl: string;
+    bridgeUrl: string;
+  }> {
+    const syncTarget = this.resolveTarget(config, creds);
+    if (syncTarget.transportMode === 'lan') return syncTarget;
+    const discovered = await this.discoverLocalRelayOrigin();
+    if (!discovered) return syncTarget;
+    return {
+      transportMode: 'lan',
+      qrRelayUrl: discovered.qrRelayUrl,
+      connectRelayUrl: discovered.connectRelayUrl,
+      bridgeUrl: buildBridgeShareUrl({
+        baseUrl: discovered.qrRelayUrl,
+        bridgePath: '/bridge',
+        sessionId: creds.sessionId,
+        keyBase64: creds.keyBase64,
+      }),
+    };
+  }
+
   private resolveTarget(config: BridgeConfig, creds: StoredCredentials): {
     transportMode: 'lan' | 'unconfigured';
     qrRelayUrl: string;
@@ -209,6 +254,16 @@ export class BackgroundBridgeManager {
   }
 
   async getState(): Promise<BridgeSessionState> {
+    const lock = await getVaultLockStatus();
+    if (lock.locked) {
+      return {
+        ...this.state,
+        bridgeUrl: '',
+        connectionState: 'idle',
+        peerConnected: false,
+        lastError: 'Vault is locked. Unlock FillIt to receive files.',
+      };
+    }
     const creds = await this.ensureCredentials(false);
     const config = await getBridgeConfig();
     const target = this.resolveTarget(config, creds);
@@ -249,10 +304,20 @@ export class BackgroundBridgeManager {
   }
 
   async ensureStarted(forceReconnect = false): Promise<BridgeSessionState> {
+    const lock = await getVaultLockStatus();
+    if (lock.locked) {
+      this.disconnectTransport();
+      return this.publishState({
+        bridgeUrl: '',
+        connectionState: 'idle',
+        peerConnected: false,
+        lastError: 'Vault is locked. Unlock FillIt to receive files.',
+      });
+    }
     const epoch = ++this.startEpoch;
     const creds = await this.ensureCredentials(false);
     const config = await getBridgeConfig();
-    const target = this.resolveTarget(config, creds);
+    const target = await this.resolveTargetAsync(config, creds);
     const connectRelayUrl = await this.resolveConnectRelayUrl(target);
     if (epoch !== this.startEpoch) return this.state;
 
@@ -795,6 +860,20 @@ export class BackgroundBridgeManager {
     }
   }
 
+  async handleVaultLocked(): Promise<void> {
+    this.disconnectTransport();
+    this.transfers.clear();
+    this.orphanChunks.clear();
+    await this.publishState({
+      bridgeUrl: '',
+      connectionState: 'idle',
+      peerConnected: false,
+      transferProgress: 0,
+      activeFileName: '',
+      lastError: 'Vault is locked. Unlock FillIt to receive files.',
+    });
+  }
+
   async handleRuntimeMessage(message: RuntimeMessage): Promise<unknown> {
     switch (message.type) {
       case 'GET_BRIDGE_STATE':
@@ -811,7 +890,8 @@ export class BackgroundBridgeManager {
 
       case 'SET_BRIDGE_CONFIG': {
         const next = await setBridgeConfig(message.bridgeConfig ?? {});
-        if (this.started || next.lanRelayUrl) {
+        const lock = await getVaultLockStatus();
+        if (!lock.locked && (this.started || next.lanRelayUrl)) {
           await this.ensureStarted(false);
         } else {
           const updatedState = await this.getState();
@@ -821,6 +901,9 @@ export class BackgroundBridgeManager {
       }
 
       case 'LIST_BRIDGE_FILES': {
+        if ((await getVaultLockStatus()).locked) {
+          return { vaultFiles: [], receivedFiles: [] };
+        }
         const [vaultFiles, receivedFiles] = await Promise.all([
           listVaultFilesMeta(),
           listReceivedFilesMeta(),
@@ -829,7 +912,7 @@ export class BackgroundBridgeManager {
       }
 
       case 'GET_BRIDGE_FILE_DATA': {
-        if (!message.fileId) return null;
+        if (!message.fileId || (await getVaultLockStatus()).locked) return null;
         return message.fileSource === 'received'
           ? serializeReceivedFileForMessage(message.fileId)
           : serializeVaultFileForMessage(message.fileId);

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BridgeConfig, BridgeSessionState, KnowledgeGraph, ReceivedFileMeta } from '../../core/types';
+import type { BridgeConfig, BridgeSessionState, KnowledgeGraph, ReceivedFileMeta, VaultLockStatus } from '../../core/types';
 import {
   getBridgeConfig,
   getGraphSnapshot,
   sendGraphMessage,
   sendRuntimeMessage,
+  sendRuntimeMessageStrict,
   subscribeToBridgeStorage,
   subscribeToGraph,
+  subscribeToVaultStatus,
 } from '../../core/storageBridge';
 import { getReceivedFileRecord, listReceivedFilesMeta } from '../../core/binaryStore';
 import './App.css';
@@ -60,12 +62,18 @@ function ReceivedThumbnail({ file }: { file: ReceivedFileMeta }) {
 
 function App() {
   const [graph, setGraph] = useState<KnowledgeGraph | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultLockStatus>({ enabled: false, locked: false });
+  const [pinInput, setPinInput] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [unlockBusy, setUnlockBusy] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [showQr, setShowQr] = useState(false);
   const [bridgeState, setBridgeState] = useState<BridgeSessionState | null>(null);
   const [bridgeConfig, setBridgeConfigState] = useState<BridgeConfig | null>(null);
   const [receivedFiles, setReceivedFiles] = useState<ReceivedFileMeta[]>([]);
   const [copied, setCopied] = useState(false);
+  const [previewFile, setPreviewFile] = useState<{ meta: ReceivedFileMeta; url: string } | null>(null);
+  const [previewError, setPreviewError] = useState('');
   const qrRef = useRef<HTMLCanvasElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -74,22 +82,62 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const url = previewFile?.url;
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [previewFile?.url]);
+
+  useEffect(() => {
+    if (!previewFile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setPreviewFile(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewFile]);
+
+  useEffect(() => {
     let active = true;
-    void getGraphSnapshot().then((snapshot) => {
-      if (active) setGraph(snapshot);
-    });
-    void Promise.all([
-      listReceivedFilesMeta(),
-      sendRuntimeMessage<BridgeSessionState>({ type: 'GET_BRIDGE_STATE' }),
-      getBridgeConfig(),
-    ]).then(([files, state, cfg]) => {
+    const loadUnlocked = () => {
+      void getGraphSnapshot().then((snapshot) => {
+        if (active) setGraph(snapshot);
+      });
+      void Promise.all([
+        listReceivedFilesMeta(),
+        sendRuntimeMessage<BridgeSessionState>({ type: 'GET_BRIDGE_STATE' }),
+        getBridgeConfig(),
+      ]).then(([files, state, cfg]) => {
+        if (!active) return;
+        setReceivedFiles(files);
+        if (state) setBridgeState(state);
+        setBridgeConfigState(cfg);
+      });
+    };
+
+    void sendRuntimeMessage<VaultLockStatus>({ type: 'GET_VAULT_STATUS' }).then((status) => {
       if (!active) return;
-      setReceivedFiles(files);
-      if (state) setBridgeState(state);
-      setBridgeConfigState(cfg);
+      if (status) setVaultStatus(status);
+      if (!status?.locked) loadUnlocked();
     });
+
     const unsubGraph = subscribeToGraph((next) => {
       if (active) setGraph(next);
+    });
+    const unsubVault = subscribeToVaultStatus((status) => {
+      if (!active) return;
+      setVaultStatus(status);
+      if (status.locked) {
+        setGraph(null);
+        setReceivedFiles([]);
+        setShowQr(false);
+        setPreviewFile(null);
+      } else {
+        loadUnlocked();
+      }
     });
     const unsubBridge = subscribeToBridgeStorage({
       onState: (state) => {
@@ -107,6 +155,7 @@ function App() {
     return () => {
       active = false;
       unsubGraph();
+      unsubVault();
       unsubBridge();
     };
   }, []);
@@ -129,7 +178,11 @@ function App() {
     const url = bridgeState.bridgeUrl;
     void import('qrcode').then(({ default: QRCode }) => {
       if (!active) return;
-      return QRCode.toCanvas(canvas, url, { width: 152, margin: 1 });
+      return QRCode.toCanvas(canvas, url, {
+        width: 152,
+        margin: 1,
+        color: { dark: '#111827', light: '#ffffff' },
+      });
     });
     return () => {
       active = false;
@@ -188,7 +241,19 @@ function App() {
 
   const deleteFile = async (id: string) => {
     await sendRuntimeMessage({ type: 'DELETE_RECEIVED_FILE', fileId: id });
+    if (previewFile?.meta.id === id) setPreviewFile(null);
     setReceivedFiles(await listReceivedFilesMeta());
+  };
+
+  const openPreview = async (file: ReceivedFileMeta) => {
+    setPreviewError('');
+    const rec = await getReceivedFileRecord(file.id);
+    if (!rec) {
+      setPreviewError('Could not load file for preview.');
+      return;
+    }
+    const url = URL.createObjectURL(rec.blob);
+    setPreviewFile({ meta: file, url });
   };
 
   const toggleAutoDownload = async (checked: boolean) => {
@@ -214,6 +279,76 @@ function App() {
     }
   };
 
+  const unlockPopup = async () => {
+    if (!pinInput.trim()) {
+      setUnlockError('Enter your Vault PIN or passphrase.');
+      return;
+    }
+    setUnlockBusy(true);
+    setUnlockError('');
+    try {
+      const next = await sendRuntimeMessageStrict<VaultLockStatus>({
+        type: 'UNLOCK_VAULT',
+        passphrase: pinInput,
+      });
+      setVaultStatus(next);
+      setPinInput('');
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : 'Incorrect Vault PIN or passphrase.');
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  if (vaultStatus.locked) {
+    return (
+      <main className="toolbar">
+        <header className="toolbar__header">
+          <div>
+            <h1>FillIt</h1>
+            <p>Vault locked</p>
+          </div>
+          <span className="toolbar__status toolbar__status--locked"><i /> Locked</span>
+        </header>
+
+        <section className="toolbar__profile">
+          <div className="toolbar__section-heading">
+            <span className="toolbar__eyebrow">AES-256-GCM ENCRYPTED</span>
+            <span className="toolbar__local-badge">RAM session</span>
+          </div>
+          <p className="toolbar__profile-detail" style={{ marginTop: 8 }}>
+            Enter your master PIN or passphrase to decrypt your profiles and documents for this browser session.
+          </p>
+          <form
+            className="toolbar__unlock-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void unlockPopup();
+            }}
+          >
+            <input
+              type="password"
+              aria-label="Vault PIN or passphrase"
+              placeholder="Master PIN or passphrase"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.currentTarget.value)}
+              autoFocus
+            />
+            <button type="submit" className="toolbar__primary-btn" disabled={unlockBusy}>
+              {unlockBusy ? 'Unlocking…' : 'Unlock'}
+            </button>
+          </form>
+          {unlockError && <p className="toolbar__error" role="alert">{unlockError}</p>}
+        </section>
+
+        <footer className="toolbar__footer">
+          <span>Session key clears on browser restart</span>
+          <span className="toolbar__version">v0.3</span>
+        </footer>
+      </main>
+    );
+  }
+
   return (
     <main className="toolbar">
       <header className="toolbar__header">
@@ -221,7 +356,19 @@ function App() {
           <h1>FillIt</h1>
           <p>Autofill &amp; Phone Bridge</p>
         </div>
-        <span className="toolbar__status"><i /> Local</span>
+        <div className="toolbar__header-right">
+          {vaultStatus.enabled && (
+            <button
+              type="button"
+              className="toolbar__ghost-btn"
+              title="Lock Vault now"
+              onClick={() => void sendRuntimeMessage<VaultLockStatus>({ type: 'LOCK_VAULT' }).then((s) => s && setVaultStatus(s))}
+            >
+              Lock
+            </button>
+          )}
+          <span className="toolbar__status"><i /> {vaultStatus.enabled ? 'Encrypted' : 'Local'}</span>
+        </div>
       </header>
 
       <section className="toolbar__profile">
@@ -282,23 +429,19 @@ function App() {
           <div className="toolbar__qr-box">
             {bridgeState?.bridgeUrl ? (
               <>
-                <canvas ref={qrRef} />
+                <div className="toolbar__qr-frame">
+                  <canvas ref={qrRef} />
+                </div>
                 <p className="toolbar__qr-status">{statusLabel(bridgeState)}</p>
                 <div className="toolbar__qr-actions">
                   <button type="button" className="toolbar__ghost-btn" onClick={() => void copyLink()}>
                     {copied ? 'Copied!' : 'Copy link'}
-                  </button>
-                  <button type="button" className="toolbar__ghost-btn" onClick={openVault}>
-                    Relay settings
                   </button>
                 </div>
               </>
             ) : (
               <div className="toolbar__qr-empty">
                 <p>{bridgeState?.lastError || 'Run npm run relay (or npm run dev) and connect both devices to the same Wi-Fi.'}</p>
-                <button type="button" className="toolbar__ghost-btn" onClick={openVault}>
-                  Open Bridge Settings
-                </button>
               </div>
             )}
           </div>
@@ -313,18 +456,36 @@ function App() {
           />
         </label>
 
+        {previewError && <p className="toolbar__error" role="alert">{previewError}</p>}
+
         {receivedFiles.length > 0 && (
           <div className="toolbar__received">
             <span className="toolbar__eyebrow">RECEIVED FILES ({receivedFiles.length})</span>
             <div className="toolbar__received-list">
               {receivedFiles.slice(0, 5).map((file) => (
                 <div key={file.id} className="toolbar__received-item">
-                  <ReceivedThumbnail file={file} />
+                  <button
+                    type="button"
+                    className="toolbar__thumb-btn"
+                    title="Preview file"
+                    aria-label={`Preview ${file.name}`}
+                    onClick={() => void openPreview(file)}
+                  >
+                    <ReceivedThumbnail file={file} />
+                  </button>
                   <div className="toolbar__received-meta">
                     <strong title={file.name}>{file.name}</strong>
                     <small>{formatBytes(file.size)}{file.savedToVault ? ' · In Vault' : ''}</small>
                   </div>
                   <div className="toolbar__received-btns">
+                    <button
+                      type="button"
+                      title="Preview"
+                      aria-label={`Preview ${file.name}`}
+                      onClick={() => void openPreview(file)}
+                    >
+                      👁
+                    </button>
                     <button type="button" title="Save to Laptop" onClick={() => void downloadFile(file)}>↓</button>
                     <button
                       type="button"
@@ -344,14 +505,71 @@ function App() {
       </section>
 
       <button type="button" className="toolbar__vault" onClick={openVault}>
-        <span><strong>Knowledge Vault &amp; Bridge Settings</strong><small>Profiles, relay URL, and received queue</small></span>
+        <span><strong>Knowledge Vault</strong><small>Profiles, stored files, and security</small></span>
         <b aria-hidden="true">→</b>
       </button>
 
       <footer className="toolbar__footer">
-        <span>E2EE · key stays in QR fragment</span>
-        <span className="toolbar__version">v0.2</span>
+        <span>Same Wi-Fi · E2EE</span>
+        <span className="toolbar__version">v0.3</span>
       </footer>
+
+      {previewFile && (
+        <div
+          className="toolbar__preview-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview ${previewFile.meta.name}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewFile(null);
+          }}
+        >
+          <div className="toolbar__preview-sheet">
+            <div className="toolbar__preview-head">
+              <div className="toolbar__preview-title">
+                <strong title={previewFile.meta.name}>{previewFile.meta.name}</strong>
+                <small>{formatBytes(previewFile.meta.size)} · {previewFile.meta.mimeType || 'File'}</small>
+              </div>
+              <button
+                type="button"
+                className="toolbar__ghost-btn"
+                onClick={() => setPreviewFile(null)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="toolbar__preview-stage">
+              {previewFile.meta.mimeType.startsWith('image/') ? (
+                <img src={previewFile.url} alt={previewFile.meta.name} />
+              ) : previewFile.meta.mimeType === 'application/pdf' ? (
+                <iframe src={previewFile.url} title={previewFile.meta.name} />
+              ) : (
+                <div className="toolbar__preview-fallback">
+                  <span>{previewFile.meta.name.split('.').pop()?.toUpperCase().slice(0, 5) || 'FILE'}</span>
+                  <p>Inline preview is available for images and PDFs.</p>
+                </div>
+              )}
+            </div>
+            <div className="toolbar__preview-actions">
+              <button type="button" className="toolbar__primary-btn" onClick={() => void downloadFile(previewFile.meta)}>
+                Download
+              </button>
+              <button
+                type="button"
+                className="toolbar__ghost-btn"
+                disabled={previewFile.meta.savedToVault}
+                onClick={() => {
+                  void saveToVault(previewFile.meta.id).then(() => {
+                    setPreviewFile((prev) => prev ? { ...prev, meta: { ...prev.meta, savedToVault: true } } : null);
+                  });
+                }}
+              >
+                {previewFile.meta.savedToVault ? 'In Vault' : 'Save to Vault'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { STANDALONE_BRIDGE_HTML } from './bridge-html.mjs';
+import { detectLanIp } from './lan-ip.mjs';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const SESSION_TTL_MS = 30 * 60 * 1000;
@@ -323,7 +324,15 @@ export function createNodeRelay(options = {}) {
     const pathname = parsedUrl.pathname;
 
     if (pathname === '/health') {
-      sendJson(res, 200, { ok: true, service: 'fillit-bridge-relay', runtime: 'node' });
+      const hostHeader = typeof req.headers?.host === 'string' ? req.headers.host : '';
+      const portMatch = hostHeader.match(/:(\d+)$/);
+      const port = portMatch ? Number(portMatch[1]) : Number(process.env.RELAY_PORT ?? process.env.PORT ?? 3000);
+      sendJson(res, 200, {
+        ok: true,
+        service: 'fillit-bridge-relay',
+        runtime: 'node',
+        lanOrigin: `http://${detectLanIp()}:${port}`,
+      });
       return;
     }
 

@@ -21,6 +21,15 @@ export function transformValue(key: ProfileField | string, raw: string, context:
   if (key === 'cgpa' || key === 'gpa') {
     const numeric = Number.parseFloat(raw);
     if (!Number.isFinite(numeric)) return raw;
+    if (/(percentage|percent|marks\s*%|\b%\b|aggregate)/i.test(text) && !/\b(cgpa|gpa)\b/i.test(text)) {
+      const pct = numeric <= 4
+        ? Math.min(100, numeric * 25)
+        : numeric <= 10
+          ? Math.min(100, numeric * 9.5)
+          : Math.min(100, numeric);
+      const rounded = Number(pct.toFixed(2));
+      return context.fieldType === 'number' ? String(rounded) : rounded.toFixed(2);
+    }
     return /decimal|0\.00|two decimal/.test(text) && context.fieldType !== 'number'
       ? numeric.toFixed(2)
       : String(numeric);

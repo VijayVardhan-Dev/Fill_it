@@ -27,10 +27,7 @@ server.listen({ port, host, ipv6Only: false }, () => {
   console.log('  FillIt Standalone File Bridge Relay');
   console.log(`  Local:    http://127.0.0.1:${port}/bridge`);
   console.log(`  LAN IP:   http://${lanIp}:${port}/bridge`);
-  console.log(`  Relay:    http://${lanIp}:${port}`);
-  console.log('');
-  console.log('  Paste the Relay URL into FillIt -> Knowledge Vault -> Bridge Settings');
-  console.log('  if using a production build on the same Wi-Fi.');
+  console.log('  Both phone and laptop must be on the same Wi-Fi network.');
   console.log('');
 });
 

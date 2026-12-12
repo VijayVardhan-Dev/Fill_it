@@ -173,6 +173,7 @@ test('End-to-end WebSocket multi-chunk transfer & CORS preflight via createNodeR
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.ok, true);
+    assert.match(healthJson.lanOrigin, /^http:\/\/.+:\d+$/);
 
     const htmlRes = await fetch(`${baseUrl}/bridge`);
     assert.equal(htmlRes.status, 200);
@@ -734,6 +735,60 @@ test('subscribeToBridgeStorage emits distinct same-millisecond state transitions
     unsub();
     assert.deepEqual(seen, ['connecting', 'waiting']);
   } finally {
+    globalThis.browser = prevBrowser;
+  }
+});
+
+test('Vault seed guard prevents deleted documents from being re-seeded', async () => {
+  const localStore = new Map();
+  const browserStore = new Map();
+  const prevLocalStorage = globalThis.localStorage;
+  const prevBrowser = globalThis.browser;
+  globalThis.localStorage = {
+    getItem(k) { return localStore.has(k) ? localStore.get(k) : null; },
+    setItem(k, v) { localStore.set(k, String(v)); },
+    removeItem(k) { localStore.delete(k); },
+  };
+  globalThis.browser = {
+    storage: {
+      local: {
+        async get(k) { return { [k]: browserStore.get(k) }; },
+        async set(obj) { for (const [k, v] of Object.entries(obj)) browserStore.set(k, v); },
+        async remove(k) { browserStore.delete(k); },
+      },
+    },
+  };
+
+  try {
+    const {
+      isVaultSeededFlag,
+      markVaultSeededFlag,
+      resolveVaultSeedDecision,
+      VAULT_SEEDED_KEY,
+    } = await import('../core/vaultSeedState.ts');
+
+    assert.equal(await isVaultSeededFlag(), false);
+    assert.equal(
+      resolveVaultSeedDecision({ existingCount: 0, alreadySeeded: false, lockEnabled: false, hasActiveKey: false }),
+      'seed',
+    );
+    assert.equal(
+      resolveVaultSeedDecision({ existingCount: 0, alreadySeeded: false, lockEnabled: true, hasActiveKey: false }),
+      'skip_locked',
+    );
+
+    await markVaultSeededFlag();
+    assert.equal(await isVaultSeededFlag(), true);
+    assert.equal(browserStore.get(VAULT_SEEDED_KEY), true);
+    assert.equal(localStore.get(VAULT_SEEDED_KEY), '1');
+
+    // After deleting all vault documents, existingCount hits 0 but alreadySeeded stays true
+    assert.equal(
+      resolveVaultSeedDecision({ existingCount: 0, alreadySeeded: await isVaultSeededFlag(), lockEnabled: false, hasActiveKey: false }),
+      'skip_seeded',
+    );
+  } finally {
+    globalThis.localStorage = prevLocalStorage;
     globalThis.browser = prevBrowser;
   }
 });

@@ -29,7 +29,7 @@ const matchRules: MatchRule[] = [
   { key: 'website', patterns: [/\b(website|web site|personal url|homepage)\b/i] },
   { key: 'school', patterns: [/\b(school|college|university|institution)\b/i] },
   { key: 'degree', patterns: [/\b(degree|qualification|major|course of study)\b/i] },
-  { key: 'cgpa', patterns: [/\b(cgpa|gpa|grade point|academic score)\b/i] },
+  { key: 'cgpa', patterns: [/\b(cgpa|gpa|grade point|academic score|percentage|aggregate)\b|marks\s*%/i] },
   { key: 'yearsExperience', patterns: [/\b(years? of experience|work experience|experience in years)\b/i] },
   { key: 'bio', patterns: [/\b(bio|about you|professional summary|about me)\b/i] },
 ];
