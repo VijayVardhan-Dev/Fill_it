@@ -1,13 +1,12 @@
 {
-  "name": "wxt-react-starter",
-  "description": "manifest.json description",
+  "name": "fillit-extension",
+  "description": "Local-first click-to-fill browser extension with same-Wi-Fi encrypted file bridge",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
     "dev": "wxt --host ::",
-    "dev:bridge": "node scripts/dev-bridge.mjs",
-    "dev:lan": "node scripts/dev-bridge.mjs --lan",
+    "dev:lan": "node scripts/dev-bridge.mjs",
     "relay": "node scripts/relay-server.mjs",
     "dev:firefox": "wxt -b firefox",
     "build": "wxt build",
@@ -22,19 +21,15 @@
     "@floating-ui/dom": "^1.8.0",
     "@types/qrcode": "^1.5.6",
     "dexie": "^4.4.6",
-    "lucide-react": "^1.57.0",
     "pdf-lib": "^1.17.1",
     "qrcode": "^1.5.4",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.3",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@wxt-dev/module-react": "^1.1.5",
-    "postcss-rem-to-responsive-pixel": "^7.0.8",
-    "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3",
     "web-ext": "^10.5.0",
     "wxt": "^0.21.3"

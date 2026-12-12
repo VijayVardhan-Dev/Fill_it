@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import { createUuid } from '../../core/aesGcm';
 import {
   deleteVaultFile,
@@ -25,7 +24,6 @@ import {
 import type {
   AiConfig,
   BridgeConfig,
-  BridgeMode,
   BridgeSessionState,
   KnowledgeGraph,
   Persona,
@@ -90,16 +88,14 @@ export function VaultApp() {
   const [receivedFiles, setReceivedFiles] = useState<ReceivedFileMeta[]>([]);
   const [bridgeState, setBridgeState] = useState<BridgeSessionState | null>(null);
   const [bridgeConfig, setBridgeConfigState] = useState<BridgeConfig>({
-    mode: 'auto',
-    cloudRelayUrl: '',
     lanRelayUrl: '',
     autoDownload: false,
   });
-  const [cloudInput, setCloudInput] = useState('');
   const [lanInput, setLanInput] = useState('');
   const [relayTestStatus, setRelayTestStatus] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const qrRef = useRef<HTMLCanvasElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   const refreshBridgeFiles = async () => {
     const [docs, rec] = await Promise.all([listVaultFilesMeta(), listReceivedFilesMeta()]);
@@ -107,39 +103,56 @@ export function VaultApp() {
     setReceivedFiles(rec);
   };
 
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
   useEffect(() => {
+    let active = true;
     void getGraphSnapshot().then((snapshot) => {
-      if (snapshot) {
+      if (active && snapshot) {
         setGraph(snapshot);
         setSelectedId(snapshot.activePersonaId);
       }
     });
-    void getAiConfig().then(setAiConfigState);
-    void ensureVaultSeeded().then(setDocuments);
-    void listReceivedFilesMeta().then(setReceivedFiles);
+    void getAiConfig().then((cfg) => {
+      if (active) setAiConfigState(cfg);
+    });
+    void ensureVaultSeeded().then((docs) => {
+      if (active) setDocuments(docs);
+    });
+    void listReceivedFilesMeta().then((rec) => {
+      if (active) setReceivedFiles(rec);
+    });
     void getBridgeConfig().then((cfg) => {
+      if (!active) return;
       setBridgeConfigState(cfg);
-      setCloudInput(cfg.cloudRelayUrl);
       setLanInput(cfg.lanRelayUrl);
     });
     void sendRuntimeMessage<BridgeSessionState>({ type: 'START_BRIDGE_SESSION' }).then((state) => {
-      if (state) setBridgeState(state);
+      if (active && state) setBridgeState(state);
     });
 
     const unsubGraph = subscribeToGraph((snapshot) => {
+      if (!active) return;
       setGraph(snapshot);
       setSelectedId((current) => current || snapshot.activePersonaId);
     });
     const unsubBridge = subscribeToBridgeStorage({
-      onState: setBridgeState,
-      onFilesChanged: () => void refreshBridgeFiles(),
+      onState: (state) => {
+        if (active) setBridgeState(state);
+      },
+      onFilesChanged: () => {
+        if (active) void refreshBridgeFiles();
+      },
       onConfig: (cfg) => {
+        if (!active) return;
         setBridgeConfigState(cfg);
-        setCloudInput(cfg.cloudRelayUrl);
         setLanInput(cfg.lanRelayUrl);
       },
     });
     return () => {
+      active = false;
       unsubGraph();
       unsubBridge();
     };
@@ -147,7 +160,16 @@ export function VaultApp() {
 
   useEffect(() => {
     if (!bridgeState?.bridgeUrl || !qrRef.current) return;
-    void QRCode.toCanvas(qrRef.current, bridgeState.bridgeUrl, { width: 176, margin: 1 });
+    let active = true;
+    const canvas = qrRef.current;
+    const url = bridgeState.bridgeUrl;
+    void import('qrcode').then(({ default: QRCode }) => {
+      if (!active) return;
+      return QRCode.toCanvas(canvas, url, { width: 176, margin: 1 });
+    });
+    return () => {
+      active = false;
+    };
   }, [bridgeState?.bridgeUrl]);
 
   if (!graph) return <main className="vault-loading">Loading Knowledge Vault…</main>;
@@ -166,13 +188,16 @@ export function VaultApp() {
     if (!graph) return;
     const snapshot = { ...graph, updatedAt: Date.now(), isUserModified: true };
     setGraph(snapshot);
-    void sendGraphMessage({ type: 'UPDATE_GRAPH', graph: snapshot }).then(() => setSaved(true));
+    void sendGraphMessage({ type: 'UPDATE_GRAPH', graph: snapshot }).then((res) => {
+      if (res) setSaved(true);
+    });
   };
 
   const addPersona = () => {
     const next = emptyPersona();
-    setGraph({ ...graph, personas: [...graph.personas, next], activePersonaId: next.id });
+    setGraph({ ...graph, updatedAt: Date.now(), personas: [...graph.personas, next], activePersonaId: next.id });
     setSelectedId(next.id);
+    setSaved(false);
   };
 
   const updateAiConfig = (patch: Partial<AiConfig>) => {
@@ -190,6 +215,7 @@ export function VaultApp() {
         personas: graph.personas.map((item) => (item.id === persona.id ? { ...item, profile: { ...item.profile, ...profile } } : item)),
       });
       setResumeText('');
+      setSaved(false);
       setImportStatus('Profile fields staged. Save changes to commit.');
     }).catch(() => setImportStatus('Could not parse that text.'));
   };
@@ -201,7 +227,6 @@ export function VaultApp() {
     });
     if (next) {
       setBridgeConfigState(next);
-      setCloudInput(next.cloudRelayUrl);
       setLanInput(next.lanRelayUrl);
     }
     const state = await sendRuntimeMessage<BridgeSessionState>({ type: 'START_BRIDGE_SESSION' });
@@ -209,11 +234,9 @@ export function VaultApp() {
   };
 
   const testRelayConnection = async () => {
-    const target = normalizeRelayUrl(
-      bridgeConfig.mode === 'lan' ? (lanInput || cloudInput) : (cloudInput || lanInput),
-    );
+    const target = normalizeRelayUrl(lanInput);
     if (!target) {
-      setRelayTestStatus('Enter a relay URL first.');
+      setRelayTestStatus('Enter a local LAN relay URL first.');
       return;
     }
     setRelayTestStatus(`Testing ${target}…`);
@@ -288,13 +311,13 @@ export function VaultApp() {
             </div>
           </div>
 
-          <div className="vault-title vault-title--section"><div><p className="vault-eyebrow">PHONE TO LAPTOP</p><h2>File Bridge &amp; Relay</h2></div><span className="vault-chip">{bridgeState?.transportMode === 'cloud' ? 'Cloud Relay' : bridgeState?.transportMode === 'lan' ? 'Same Wi-Fi LAN' : 'Setup needed'}</span></div>
+          <div className="vault-title vault-title--section"><div><p className="vault-eyebrow">PHONE TO LAPTOP</p><h2>File Bridge (Same Wi-Fi)</h2></div><span className="vault-chip">{bridgeState?.transportMode === 'lan' ? 'Same Wi-Fi LAN' : 'Setup needed'}</span></div>
           <div className="vault-card vault-bridge-panel">
             <div className="vault-bridge-qr-col">
               {bridgeState?.bridgeUrl ? (
                 <canvas ref={qrRef} className="vault-qr-canvas" />
               ) : (
-                <div className="vault-qr-placeholder">Configure Cloud Relay or run LAN relay</div>
+                <div className="vault-qr-placeholder">Run npm run relay or set LAN URL</div>
               )}
               <div className="vault-bridge-btn-row">
                 <button
@@ -309,9 +332,14 @@ export function VaultApp() {
                     type="button"
                     className="vault-btn-secondary"
                     onClick={() => {
-                      void navigator.clipboard.writeText(bridgeState.bridgeUrl);
-                      setCopiedUrl(true);
-                      setTimeout(() => setCopiedUrl(false), 1500);
+                      void navigator.clipboard?.writeText(bridgeState.bridgeUrl).then(() => {
+                        setCopiedUrl(true);
+                        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                        copyTimerRef.current = window.setTimeout(() => {
+                          copyTimerRef.current = null;
+                          setCopiedUrl(false);
+                        }, 1500);
+                      }).catch(() => {});
                     }}
                   >
                     {copiedUrl ? 'Copied!' : 'Copy Phone Link'}
@@ -325,23 +353,12 @@ export function VaultApp() {
                     ? `Receiving ${bridgeState.activeFileName} (${bridgeState.transferProgress}%)`
                     : bridgeState?.peerConnected
                       ? 'Phone connected · E2EE ready'
-                      : 'Scan QR from phone on same Wi-Fi or cellular'}
+                      : 'Scan QR from phone on the same Wi-Fi network'}
               </p>
             </div>
 
             <div className="vault-bridge-settings-col">
               <div className="vault-ai-grid">
-                <label>
-                  Relay Mode
-                  <select
-                    value={bridgeConfig.mode}
-                    onChange={(e) => void updateBridgeSettings({ mode: e.currentTarget.value as BridgeMode })}
-                  >
-                    <option value="auto">Auto (Cloud Relay if set, else LAN)</option>
-                    <option value="cloud">Cloud Relay (Same or Different Network)</option>
-                    <option value="lan">Local LAN / Tunnel</option>
-                  </select>
-                </label>
                 <label className="vault-checkbox-field">
                   <span>Auto-download incoming files</span>
                   <input
@@ -351,26 +368,18 @@ export function VaultApp() {
                   />
                 </label>
                 <label className="vault-ai-key">
-                  Cloudflare Worker Relay URL (for cellular / any network)
-                  <input
-                    value={cloudInput}
-                    onChange={(e) => setCloudInput(e.currentTarget.value)}
-                    placeholder="https://fillit-bridge-relay.your-subdomain.workers.dev"
-                  />
-                </label>
-                <label className="vault-ai-key">
-                  Local LAN Relay URL (optional override, e.g. http://192.168.1.10:3000)
+                  Local LAN Relay URL (e.g. http://192.168.1.10:3000)
                   <input
                     value={lanInput}
                     onChange={(e) => setLanInput(e.currentTarget.value)}
-                    placeholder="Auto-detected in npm run dev:lan"
+                    placeholder="Auto-detected in npm run dev"
                   />
                 </label>
               </div>
               <div className="vault-import-actions">
                 <button
                   type="button"
-                  onClick={() => void updateBridgeSettings({ cloudRelayUrl: cloudInput, lanRelayUrl: lanInput })}
+                  onClick={() => void updateBridgeSettings({ lanRelayUrl: lanInput })}
                 >
                   Save Relay Settings
                 </button>

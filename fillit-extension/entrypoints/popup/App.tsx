@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import type { BridgeConfig, BridgeSessionState, KnowledgeGraph, ReceivedFileMeta } from '../../core/types';
 import {
   getBridgeConfig,
@@ -68,30 +67,45 @@ function App() {
   const [receivedFiles, setReceivedFiles] = useState<ReceivedFileMeta[]>([]);
   const [copied, setCopied] = useState(false);
   const qrRef = useRef<HTMLCanvasElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const refreshBridgeData = async () => {
-    const [files, state, cfg] = await Promise.all([
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getGraphSnapshot().then((snapshot) => {
+      if (active) setGraph(snapshot);
+    });
+    void Promise.all([
       listReceivedFilesMeta(),
       sendRuntimeMessage<BridgeSessionState>({ type: 'GET_BRIDGE_STATE' }),
       getBridgeConfig(),
-    ]);
-    setReceivedFiles(files);
-    if (state) setBridgeState(state);
-    setBridgeConfigState(cfg);
-  };
-
-  useEffect(() => {
-    void getGraphSnapshot().then(setGraph);
-    void refreshBridgeData();
-    const unsubGraph = subscribeToGraph(setGraph);
+    ]).then(([files, state, cfg]) => {
+      if (!active) return;
+      setReceivedFiles(files);
+      if (state) setBridgeState(state);
+      setBridgeConfigState(cfg);
+    });
+    const unsubGraph = subscribeToGraph((next) => {
+      if (active) setGraph(next);
+    });
     const unsubBridge = subscribeToBridgeStorage({
-      onState: setBridgeState,
-      onFilesChanged: () => {
-        void listReceivedFilesMeta().then(setReceivedFiles);
+      onState: (state) => {
+        if (active) setBridgeState(state);
       },
-      onConfig: setBridgeConfigState,
+      onFilesChanged: () => {
+        void listReceivedFilesMeta().then((files) => {
+          if (active) setReceivedFiles(files);
+        });
+      },
+      onConfig: (cfg) => {
+        if (active) setBridgeConfigState(cfg);
+      },
     });
     return () => {
+      active = false;
       unsubGraph();
       unsubBridge();
     };
@@ -99,19 +113,31 @@ function App() {
 
   useEffect(() => {
     if (!showQr) return;
+    let active = true;
     void sendRuntimeMessage<BridgeSessionState>({ type: 'START_BRIDGE_SESSION' }).then((state) => {
-      if (state) setBridgeState(state);
+      if (active && state) setBridgeState(state);
     });
+    return () => {
+      active = false;
+    };
   }, [showQr]);
 
   useEffect(() => {
     if (!showQr || !bridgeState?.bridgeUrl || !qrRef.current) return;
-    void QRCode.toCanvas(qrRef.current, bridgeState.bridgeUrl, { width: 152, margin: 1 });
+    let active = true;
+    const canvas = qrRef.current;
+    const url = bridgeState.bridgeUrl;
+    void import('qrcode').then(({ default: QRCode }) => {
+      if (!active) return;
+      return QRCode.toCanvas(canvas, url, { width: 152, margin: 1 });
+    });
+    return () => {
+      active = false;
+    };
   }, [showQr, bridgeState?.bridgeUrl]);
 
   const openVault = () => {
-    const popupUrl = browser.runtime.getURL('/popup.html');
-    void browser.tabs.create({ url: popupUrl.replace('/popup.html', '/vault.html') });
+    void browser.tabs.create({ url: browser.runtime.getURL('/vault.html') });
   };
 
   const activePersona = graph?.personas.find((persona) => persona.id === graph.activePersonaId) ?? graph?.personas[0];
@@ -121,7 +147,9 @@ function App() {
     const nextGraph = { ...graph, activePersonaId: personaId, updatedAt: Date.now() };
     setGraph(nextGraph);
     setProfileError('');
-    void sendGraphMessage({ type: 'UPDATE_GRAPH', graph: nextGraph }).catch(() => {
+    void sendGraphMessage({ type: 'UPDATE_GRAPH', graph: nextGraph }).then((res) => {
+      if (!res) setProfileError('Could not save profile selection.');
+    }).catch(() => {
       setProfileError('Could not save profile selection.');
     });
   };
@@ -173,9 +201,17 @@ function App() {
 
   const copyLink = async () => {
     if (!bridgeState?.bridgeUrl) return;
-    await navigator.clipboard.writeText(bridgeState.bridgeUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      await navigator.clipboard?.writeText(bridgeState.bridgeUrl);
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1500);
+    } catch {
+      // Clipboard permission denied or unavailable.
+    }
   };
 
   return (
@@ -218,11 +254,7 @@ function App() {
         <div className="toolbar__section-heading">
           <span className="toolbar__eyebrow">RECEIVE FROM PHONE</span>
           <span className="toolbar__mode-pill">
-            {bridgeState?.transportMode === 'cloud'
-              ? 'Cloud Relay'
-              : bridgeState?.transportMode === 'lan'
-                ? 'Same Wi-Fi'
-                : 'Setup'}
+            {bridgeState?.transportMode === 'lan' ? 'Same Wi-Fi' : 'Setup'}
           </span>
         </div>
 
@@ -263,7 +295,7 @@ function App() {
               </>
             ) : (
               <div className="toolbar__qr-empty">
-                <p>{bridgeState?.lastError || 'Configure Cloud Relay in Vault or run npm run dev:lan.'}</p>
+                <p>{bridgeState?.lastError || 'Run npm run relay (or npm run dev) and connect both devices to the same Wi-Fi.'}</p>
                 <button type="button" className="toolbar__ghost-btn" onClick={openVault}>
                   Open Bridge Settings
                 </button>

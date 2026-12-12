@@ -56,7 +56,7 @@ function sanitizeDownloadFilename(name: string): string {
 }
 
 function isPrivateLanHostname(hostname: string): boolean {
-  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') return true;
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]') return true;
   if (hostname.startsWith('192.168.') || hostname.startsWith('10.')) return true;
   return /^172\.(1[6-9]|2\d|3[01])\./.test(hostname);
 }
@@ -77,6 +77,8 @@ export class BackgroundBridgeManager {
   private reconnectAttempts = 0;
   private activeConnectionUrl = '';
   private started = false;
+  private startEpoch = 0;
+  private pollAbort: AbortController | null = null;
   private transfers = new Map<string, PendingTransfer>();
   private orphanChunks = new Map<string, { updatedAt: number; items: Array<{ chunkIndex: number; totalChunks: number; plaintext: Uint8Array }> }>();
   private localHealthCache = new Map<string, { isLocal: boolean; checkedAt: number }>();
@@ -130,81 +132,47 @@ export class BackgroundBridgeManager {
   }
 
   private resolveTarget(config: BridgeConfig, creds: StoredCredentials): {
-    transportMode: 'cloud' | 'lan' | 'unconfigured';
+    transportMode: 'lan' | 'unconfigured';
     qrRelayUrl: string;
     connectRelayUrl: string;
     bridgeUrl: string;
   } {
-    const cloudUrl = config.cloudRelayUrl.trim().replace(/\/+$/, '');
     const lanUrl = config.lanRelayUrl.trim().replace(/\/+$/, '');
     const isDev = Boolean(import.meta.env?.DEV);
     const envLan = isDev ? ((import.meta.env?.VITE_LAN_ORIGIN as string | undefined) ?? '').trim().replace(/\/+$/, '') : '';
-    const envTunnel = ((import.meta.env?.VITE_PUBLIC_TUNNEL_URL as string | undefined) ?? '').trim().replace(/\/+$/, '');
+    const target = lanUrl || envLan;
 
-    const pickCloud = () => {
-      const target = cloudUrl || envTunnel;
-      if (!target) return null;
+    if (!target) {
       return {
-        transportMode: 'cloud' as const,
-        qrRelayUrl: target,
-        connectRelayUrl: target,
-        bridgeUrl: buildBridgeShareUrl({
-          baseUrl: target,
-          bridgePath: '/bridge',
-          sessionId: creds.sessionId,
-          keyBase64: creds.keyBase64,
-        }),
+        transportMode: 'unconfigured',
+        qrRelayUrl: '',
+        connectRelayUrl: '',
+        bridgeUrl: '',
       };
-    };
+    }
 
-    const pickLan = () => {
-      const target = lanUrl || envLan;
-      if (!target) return null;
-      // On Windows, connecting locally via 127.0.0.1 avoids firewall hairpin issues
-      // while the QR code still gives the phone the scannable LAN IP.
-      let connectRelayUrl = target;
-      if (envLan && target === envLan) {
-        try {
-          const parsed = new URL(target);
-          connectRelayUrl = `${parsed.protocol}//127.0.0.1${parsed.port ? `:${parsed.port}` : ''}`;
-        } catch {
-          connectRelayUrl = target;
-        }
+    // On Windows, connecting locally via 127.0.0.1 avoids firewall hairpin issues
+    // while the QR code still gives the phone the scannable LAN IP.
+    let connectRelayUrl = target;
+    if (envLan && target === envLan) {
+      try {
+        const parsed = new URL(target);
+        connectRelayUrl = `${parsed.protocol}//127.0.0.1${parsed.port ? `:${parsed.port}` : ''}`;
+      } catch {
+        connectRelayUrl = target;
       }
-      return {
-        transportMode: 'lan' as const,
-        qrRelayUrl: target,
-        connectRelayUrl,
-        bridgeUrl: buildBridgeShareUrl({
-          baseUrl: target,
-          bridgePath: '/bridge',
-          sessionId: creds.sessionId,
-          keyBase64: creds.keyBase64,
-        }),
-      };
-    };
+    }
 
-    if (config.mode === 'cloud') {
-      return pickCloud() ?? {
-        transportMode: 'unconfigured',
-        qrRelayUrl: '',
-        connectRelayUrl: '',
-        bridgeUrl: '',
-      };
-    }
-    if (config.mode === 'lan') {
-      return pickLan() ?? {
-        transportMode: 'unconfigured',
-        qrRelayUrl: '',
-        connectRelayUrl: '',
-        bridgeUrl: '',
-      };
-    }
-    return pickCloud() ?? pickLan() ?? {
-      transportMode: 'unconfigured',
-      qrRelayUrl: '',
-      connectRelayUrl: '',
-      bridgeUrl: '',
+    return {
+      transportMode: 'lan',
+      qrRelayUrl: target,
+      connectRelayUrl,
+      bridgeUrl: buildBridgeShareUrl({
+        baseUrl: target,
+        bridgePath: '/bridge',
+        sessionId: creds.sessionId,
+        keyBase64: creds.keyBase64,
+      }),
     };
   }
 
@@ -281,10 +249,12 @@ export class BackgroundBridgeManager {
   }
 
   async ensureStarted(forceReconnect = false): Promise<BridgeSessionState> {
+    const epoch = ++this.startEpoch;
     const creds = await this.ensureCredentials(false);
     const config = await getBridgeConfig();
     const target = this.resolveTarget(config, creds);
     const connectRelayUrl = await this.resolveConnectRelayUrl(target);
+    if (epoch !== this.startEpoch) return this.state;
 
     if (!connectRelayUrl) {
       this.disconnectTransport();
@@ -296,9 +266,7 @@ export class BackgroundBridgeManager {
         transportMode: 'unconfigured',
         connectionState: 'error',
         peerConnected: false,
-        lastError: config.mode === 'cloud'
-          ? 'No Cloud Relay URL configured. Deploy relay-worker or set a URL in Knowledge Vault.'
-          : 'No relay URL configured. Run npm run relay (or npm run dev:lan) or configure a Cloud Relay URL in Knowledge Vault.',
+        lastError: 'Start same-Wi-Fi relay (npm run relay or npm run dev:lan) and ensure both devices are on the same network.',
       });
     }
 
@@ -354,6 +322,8 @@ export class BackgroundBridgeManager {
     this.pingTimer = null;
     this.reconnectTimer = null;
     this.pollTimer = null;
+    this.pollAbort?.abort();
+    this.pollAbort = null;
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -403,6 +373,10 @@ export class BackgroundBridgeManager {
     }, 5000);
 
     ws.onopen = () => {
+      if (!this.started || this.ws !== ws) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
       opened = true;
       clearTimeout(openTimeout);
       this.reconnectAttempts = 0;
@@ -425,6 +399,7 @@ export class BackgroundBridgeManager {
     };
 
     ws.onmessage = (event) => {
+      if (!this.started || this.ws !== ws) return;
       if (typeof event.data === 'string') {
         void this.handleControlMessage(sessionId, relayUrl, event.data);
       } else if (event.data instanceof ArrayBuffer) {
@@ -435,6 +410,7 @@ export class BackgroundBridgeManager {
     };
 
     ws.onerror = () => {
+      if (!this.started || this.ws !== ws) return;
       if (!opened) {
         clearTimeout(openTimeout);
       }
@@ -446,7 +422,7 @@ export class BackgroundBridgeManager {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (!this.started || this.useHttpFallback) return;
+      if (!this.started || this.ws !== ws || this.useHttpFallback) return;
       this.reconnectAttempts++;
       if (this.reconnectAttempts === 2) {
         // Test HTTP poll fallback if WS keeps failing
@@ -474,9 +450,13 @@ export class BackgroundBridgeManager {
 
     const tick = async () => {
       if (!this.started || !this.useHttpFallback) return;
+      const controller = new AbortController();
+      this.pollAbort = controller;
+      const timeoutId = setTimeout(() => controller.abort(), 15_000);
       try {
         const res = await fetch(
           `${relayUrl}/api/bridge/${encodeURIComponent(sessionId)}/poll?role=receiver&after=${this.pollSeq}&wait=10000`,
+          { signal: controller.signal },
         );
         if (res.ok) {
           const data = await res.json() as {
@@ -509,11 +489,14 @@ export class BackgroundBridgeManager {
           });
         }
       } catch (err) {
+        if (!this.started || (err instanceof DOMException && err.name === 'AbortError')) return;
         await this.publishState({
           connectionState: 'reconnecting',
           lastError: err instanceof Error ? err.message : 'Could not reach bridge relay.',
         });
       } finally {
+        clearTimeout(timeoutId);
+        if (this.pollAbort === controller) this.pollAbort = null;
         if (this.started && this.useHttpFallback) {
           this.pollTimer = setTimeout(() => void tick(), 400);
         }
@@ -662,12 +645,18 @@ export class BackgroundBridgeManager {
     }
 
     const pct = Math.round((transfer.receivedCount / transfer.manifest.totalChunks) * 100);
-    await this.publishState({
-      connectionState: 'receiving',
-      peerConnected: true,
-      activeFileName: transfer.manifest.name,
-      transferProgress: pct,
-    });
+    if (
+      pct !== this.state.transferProgress ||
+      this.state.connectionState !== 'receiving' ||
+      this.state.activeFileName !== transfer.manifest.name
+    ) {
+      await this.publishState({
+        connectionState: 'receiving',
+        peerConnected: true,
+        activeFileName: transfer.manifest.name,
+        transferProgress: pct,
+      });
+    }
 
     if (transfer.receivedCount === transfer.manifest.totalChunks) {
       await this.finalizeTransfer(sessionId, relayUrl, transfer);
@@ -676,7 +665,7 @@ export class BackgroundBridgeManager {
 
   private async finalizeTransfer(sessionId: string, relayUrl: string, transfer: PendingTransfer): Promise<void> {
     this.transfers.delete(transfer.manifest.transferId);
-    const parts = transfer.chunks.map((c) => new Uint8Array(c ?? new Uint8Array(0)));
+    const parts = transfer.chunks.map((c) => (c ?? new Uint8Array(0)) as Uint8Array<ArrayBuffer>);
     const blob = new Blob(parts, { type: transfer.manifest.mimeType || 'application/octet-stream' });
 
     try {
@@ -822,7 +811,7 @@ export class BackgroundBridgeManager {
 
       case 'SET_BRIDGE_CONFIG': {
         const next = await setBridgeConfig(message.bridgeConfig ?? {});
-        if (this.started) {
+        if (this.started || next.lanRelayUrl) {
           await this.ensureStarted(false);
         } else {
           const updatedState = await this.getState();

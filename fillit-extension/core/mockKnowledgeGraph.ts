@@ -70,7 +70,3 @@ export const mockPersonas: Persona[] = [
     },
   },
 ];
-
-export function getPersona(id: Persona['id']): Persona {
-  return mockPersonas.find((persona) => persona.id === id) ?? mockPersonas[0]!;
-}

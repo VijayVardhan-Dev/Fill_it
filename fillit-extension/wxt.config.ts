@@ -1,5 +1,4 @@
 import { defineConfig } from 'wxt';
-import tailwindcss from '@tailwindcss/vite';
 import path from 'node:path';
 import { createNodeRelay } from './scripts/relay-core.mjs';
 import { detectLanIp } from './scripts/lan-ip.mjs';
@@ -21,17 +20,15 @@ export default defineConfig({
     keepProfileChanges: true,
   },
   modules: ['@wxt-dev/module-react'],
-  // Tailwind is compiled by Vite; content-script CSS is injected into its UI
-  // Shadow Root by WXT rather than added to the host page.
+  // Content-script CSS is injected into its UI Shadow Root by WXT.
   vite: () => ({
     plugins: [
-      tailwindcss(),
       {
         name: 'fillit-lan-same-origin-html',
         apply: 'serve',
         enforce: 'post',
         transformIndexHtml(html: string, ctx) {
-          // Only rewrite bridge HTML when served over HTTP (LAN/tunnel), never
+          // Only rewrite bridge HTML when served over HTTP on the LAN, never
           // during WXT's chrome-extension:// dev HTML pre-render.
           if (!ctx?.originalUrl?.startsWith('/entrypoints/bridge/')) return html;
           return html
@@ -55,16 +52,15 @@ export default defineConfig({
         },
       },
     ],
-    // Expose LAN & optional cloud relay origins to client-side code.
+    // Expose LAN origin to client-side code for same-Wi-Fi transfers.
     define: {
       'import.meta.env.VITE_LAN_ORIGIN': JSON.stringify(LAN_ORIGIN),
-      'import.meta.env.VITE_RELAY_URL': JSON.stringify(process.env.VITE_RELAY_URL ?? ''),
     },
     server: {
       host: true,
       port: DEV_PORT,
       strictPort: true,
-      // Accept connections from any hostname (LAN IP, tunnel domains, etc.).
+      // Accept connections from localhost and same-Wi-Fi LAN hostnames.
       allowedHosts: true,
       // Expose the dynamically detected LAN IP so WXT's dev HTML works
       // when opened from a phone on the same Wi-Fi network.

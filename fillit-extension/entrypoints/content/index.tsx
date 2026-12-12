@@ -35,8 +35,8 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
 
   useEffect(() => {
     if (!graph) return;
-    return watchSilentLearning(graph, (field, label, value) => setLearnCandidate({ field, label, value }));
-  }, [graph]);
+    return watchSilentLearning(graph, uiRoot, (field, label, value) => setLearnCandidate({ field, label, value }));
+  }, [graph, uiRoot]);
 
   useEffect(() => {
     const stopListening = listenForFieldInteractions(uiRoot, {
@@ -52,12 +52,6 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
           setAnchorElement(null);
           setContext(null);
         }
-      },
-      onFileField(field, anchor) {
-        setActiveField(field);
-        setAnchorElement(anchor ?? field);
-        setContext(extractFieldContext(field));
-        setCopilotField(null);
       },
       onDismiss() {
         setActiveField(null);
@@ -78,7 +72,7 @@ function FillItController({ uiRoot }: { uiRoot: HTMLElement }) {
       setContext(extractFieldContext(field));
       setCopilotField(field);
     },
-  }), [activeField, uiRoot]);
+  }), [uiRoot]);
 
   return (
     <>

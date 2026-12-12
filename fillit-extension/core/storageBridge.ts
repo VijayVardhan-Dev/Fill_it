@@ -1,11 +1,10 @@
-import type { AiConfig, BridgeConfig, BridgeSessionState, KnowledgeGraph, RuntimeMessage, VaultDocument } from './types';
+import type { AiConfig, BridgeConfig, BridgeSessionState, KnowledgeGraph, RuntimeMessage } from './types';
 import { normalizeRelayUrl } from './pipeBridge.ts';
 
 export const STORAGE_KEY = 'fillit_knowledge_graph';
 export const BACKUP_STORAGE_KEY = 'fillit_knowledge_graph_backup';
 export const CHANNEL_NAME = 'fillit_knowledge_graph_channel';
 export const AI_CONFIG_KEY = 'fillit_ai_config';
-export const DOCUMENTS_KEY = 'fillit_vault_documents';
 export const BRIDGE_CONFIG_KEY = 'fillit_bridge_config';
 export const BRIDGE_STATE_KEY = 'fillit_bridge_state';
 export const RECEIVED_FILES_PULSE_KEY = 'fillit_received_files_updated_at';
@@ -13,72 +12,14 @@ export const RECEIVED_FILES_PULSE_KEY = 'fillit_received_files_updated_at';
 type StorageChanges = Record<string, { newValue?: unknown }>;
 type StorageListener = (changes: StorageChanges) => void;
 
-function parseDocuments(raw: unknown): VaultDocument[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is VaultDocument => Boolean(item && typeof item === 'object' && typeof item.id === 'string' && typeof item.dataUrl === 'string'));
+function hasExtensionStorage(): boolean {
+  return typeof browser !== 'undefined' && Boolean(browser.storage?.local);
 }
 
-async function getDocuments(): Promise<VaultDocument[]> {
-  if (hasBrowserStorage() || hasChromeStorage()) {
-    try {
-      const result = await browser.storage.local.get(DOCUMENTS_KEY);
-      return parseDocuments(result[DOCUMENTS_KEY]);
-    } catch {
-      // Use the preview fallback below.
-    }
-  }
+function normalizeGraph(raw: unknown): KnowledgeGraph | null {
   try {
-    return parseDocuments(JSON.parse(globalThis.localStorage?.getItem(DOCUMENTS_KEY) ?? '[]'));
-  } catch {
-    return [];
-  }
-}
-
-async function setDocuments(documents: VaultDocument[]): Promise<VaultDocument[]> {
-  if (hasBrowserStorage() || hasChromeStorage()) {
-    try {
-      await browser.storage.local.set({ [DOCUMENTS_KEY]: documents });
-    } catch {
-      // Keep the local preview copy when extension storage is unavailable.
-    }
-  }
-  try {
-    globalThis.localStorage?.setItem(DOCUMENTS_KEY, JSON.stringify(documents));
-  } catch {
-    // Storage is optional in ordinary web-page preview contexts.
-  }
-  return documents;
-}
-
-export async function listVaultDocuments(): Promise<VaultDocument[]> {
-  return getDocuments();
-}
-
-export async function saveVaultDocument(document: VaultDocument): Promise<VaultDocument> {
-  const documents = await getDocuments();
-  await setDocuments([...documents.filter((item) => item.id !== document.id), document]);
-  return document;
-}
-
-export async function deleteVaultDocument(id: string): Promise<void> {
-  await setDocuments((await getDocuments()).filter((item) => item.id !== id));
-}
-
-function hasChromeStorage(): boolean {
-  return typeof globalThis !== 'undefined' &&
-    Boolean((globalThis as { chrome?: { storage?: { local?: unknown } } }).chrome?.storage?.local);
-}
-
-function hasBrowserStorage(): boolean {
-  return typeof browser !== 'undefined' &&
-    Boolean(browser.storage?.local);
-}
-
-function parseGraph(raw: string | null | undefined): KnowledgeGraph | null {
-  try {
-    if (!raw) return null;
-    const value = JSON.parse(raw) as Partial<KnowledgeGraph>;
-    if (!value.personas || !Array.isArray(value.personas)) return null;
+    const value = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Partial<KnowledgeGraph> | null;
+    if (!value || typeof value !== 'object' || !Array.isArray(value.personas)) return null;
     return {
       version: value.version ?? 1,
       updatedAt: value.updatedAt ?? 0,
@@ -97,8 +38,8 @@ function getLocalGraphCopies(): KnowledgeGraph[] {
   try {
     if (typeof globalThis.localStorage === 'undefined') return [];
     return [
-      parseGraph(globalThis.localStorage.getItem(BACKUP_STORAGE_KEY)),
-      parseGraph(globalThis.localStorage.getItem(STORAGE_KEY)),
+      normalizeGraph(globalThis.localStorage.getItem(BACKUP_STORAGE_KEY)),
+      normalizeGraph(globalThis.localStorage.getItem(STORAGE_KEY)),
     ].filter((value): value is KnowledgeGraph => value !== null);
   } catch {
     return [];
@@ -112,19 +53,42 @@ function newestGraph(graphs: KnowledgeGraph[]): KnowledgeGraph | null {
   );
 }
 
+function writeLocalStorageGraph(snapshot: KnowledgeGraph): void {
+  try {
+    if (typeof globalThis.localStorage === 'undefined') return;
+    const serialized = JSON.stringify(snapshot);
+    globalThis.localStorage.setItem(BACKUP_STORAGE_KEY, serialized);
+    globalThis.localStorage.setItem(STORAGE_KEY, serialized);
+  } catch {
+    // Storage is optional in ordinary web-page preview contexts.
+  }
+}
+
 async function getStoredGraph(): Promise<KnowledgeGraph | null> {
   const localGraph = newestGraph(getLocalGraphCopies());
   let extensionGraph: KnowledgeGraph | null = null;
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       const result = await browser.storage.local.get(STORAGE_KEY);
-      extensionGraph = parseGraph(JSON.stringify(result[STORAGE_KEY] ?? null));
+      extensionGraph = normalizeGraph(result[STORAGE_KEY]);
     } catch {
       // Fall through to the page-local fallback when the extension API is unavailable.
     }
   }
   const winner = newestGraph([localGraph, extensionGraph].filter((value): value is KnowledgeGraph => value !== null));
-  if (winner) await reconcileGraphStores(winner);
+  if (!winner) return null;
+
+  // Only sync stores that are actually behind the winner so reads stay idempotent.
+  if (hasExtensionStorage() && (!extensionGraph || winner.updatedAt > extensionGraph.updatedAt)) {
+    try {
+      await browser.storage.local.set({ [STORAGE_KEY]: winner });
+    } catch {
+      // Non-fatal
+    }
+  }
+  if (!localGraph || winner.updatedAt > localGraph.updatedAt) {
+    writeLocalStorageGraph(winner);
+  }
   return winner;
 }
 
@@ -139,7 +103,7 @@ function getFallbackAiConfig(): AiConfig | null {
 
 export async function getAiConfig(): Promise<AiConfig> {
   const fallback: AiConfig = { provider: 'local', apiKey: '', model: 'gemini-2.0-flash' };
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       const result = await browser.storage.local.get(AI_CONFIG_KEY);
       return { ...fallback, ...(result[AI_CONFIG_KEY] as Partial<AiConfig> | undefined) };
@@ -152,7 +116,7 @@ export async function getAiConfig(): Promise<AiConfig> {
 
 export async function setAiConfig(config: AiConfig): Promise<void> {
   const snapshot = { ...config };
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       await browser.storage.local.set({ [AI_CONFIG_KEY]: snapshot });
       return;
@@ -173,46 +137,23 @@ export async function setStoredGraph(graph: KnowledgeGraph): Promise<void> {
     updatedAt: graph.updatedAt || Date.now(),
     isUserModified: graph.isUserModified ?? false,
   };
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       await browser.storage.local.set({ [STORAGE_KEY]: snapshot });
     } catch {
       // Keep the local backup when extension storage is unavailable.
     }
   }
+  writeLocalStorageGraph(snapshot);
   try {
-    const serialized = JSON.stringify(snapshot);
-    globalThis.localStorage?.setItem(BACKUP_STORAGE_KEY, serialized);
-    globalThis.localStorage?.setItem(STORAGE_KEY, serialized);
     if (typeof BroadcastChannel !== 'undefined') {
       const channel = new BroadcastChannel(CHANNEL_NAME);
       channel.postMessage(snapshot);
       channel.close();
     }
   } catch {
-    // Storage is optional in ordinary web-page preview contexts.
+    // BroadcastChannel is optional.
   }
-}
-
-export async function reconcileGraphStores(graph?: KnowledgeGraph | null): Promise<KnowledgeGraph | null> {
-  const winner = graph ?? await getStoredGraph();
-  if (!winner) return null;
-  const snapshot = { ...winner };
-  if (hasBrowserStorage() || hasChromeStorage()) {
-    try {
-      await browser.storage.local.set({ [STORAGE_KEY]: snapshot });
-    } catch {
-      // Local backup remains authoritative when extension storage is unavailable.
-    }
-  }
-  try {
-    const serialized = JSON.stringify(snapshot);
-    globalThis.localStorage?.setItem(BACKUP_STORAGE_KEY, serialized);
-    globalThis.localStorage?.setItem(STORAGE_KEY, serialized);
-  } catch {
-    // Storage is optional in ordinary web-page preview contexts.
-  }
-  return snapshot;
 }
 
 export async function getGraphSnapshot(): Promise<KnowledgeGraph | null> {
@@ -221,22 +162,17 @@ export async function getGraphSnapshot(): Promise<KnowledgeGraph | null> {
 
 export function subscribeToGraph(callback: (graph: KnowledgeGraph) => void): () => void {
   const listener: StorageListener = (changes) => {
-    const graph = changes[STORAGE_KEY]?.newValue as KnowledgeGraph | undefined;
-    if (graph) {
-      void getGraphSnapshot().then((snapshot) => {
-        if (snapshot) callback(snapshot);
-      });
-    }
+    const normalized = normalizeGraph(changes[STORAGE_KEY]?.newValue);
+    if (normalized) callback(normalized);
   };
   const onStorage = (event: StorageEvent) => {
     if (event.key !== BACKUP_STORAGE_KEY && event.key !== STORAGE_KEY) return;
-    void getGraphSnapshot().then((snapshot) => {
-      if (snapshot) callback(snapshot);
-    });
+    const normalized = normalizeGraph(event.newValue);
+    if (normalized) callback(normalized);
   };
 
   let browserSubscribed = false;
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       browser.storage.onChanged.addListener(listener);
       browserSubscribed = true;
@@ -252,7 +188,7 @@ export function subscribeToGraph(callback: (graph: KnowledgeGraph) => void): () 
     channel = null;
   }
   const onMessage = (event: MessageEvent<KnowledgeGraph>) => {
-    const normalized = parseGraph(JSON.stringify(event.data));
+    const normalized = normalizeGraph(event.data);
     if (normalized) callback(normalized);
   };
   channel?.addEventListener('message', onMessage);
@@ -282,12 +218,8 @@ export async function sendGraphMessage(message: RuntimeMessage): Promise<Knowled
 
 export function defaultBridgeConfig(): BridgeConfig {
   const isDev = Boolean(import.meta.env?.DEV);
-  const envCloud = normalizeRelayUrl(import.meta.env?.VITE_RELAY_URL as string | undefined)
-    || normalizeRelayUrl(import.meta.env?.VITE_PUBLIC_TUNNEL_URL as string | undefined);
   const envLan = isDev ? normalizeRelayUrl(import.meta.env?.VITE_LAN_ORIGIN as string | undefined) : '';
   return {
-    mode: 'auto',
-    cloudRelayUrl: envCloud,
     lanRelayUrl: envLan,
     autoDownload: false,
   };
@@ -295,14 +227,12 @@ export function defaultBridgeConfig(): BridgeConfig {
 
 export async function getBridgeConfig(): Promise<BridgeConfig> {
   const defaults = defaultBridgeConfig();
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       const result = await browser.storage.local.get(BRIDGE_CONFIG_KEY);
       const saved = result[BRIDGE_CONFIG_KEY] as Partial<BridgeConfig> | undefined;
       if (saved) {
         return {
-          mode: saved.mode ?? defaults.mode,
-          cloudRelayUrl: saved.cloudRelayUrl !== undefined ? normalizeRelayUrl(saved.cloudRelayUrl) : defaults.cloudRelayUrl,
           lanRelayUrl: saved.lanRelayUrl !== undefined ? normalizeRelayUrl(saved.lanRelayUrl) : defaults.lanRelayUrl,
           autoDownload: Boolean(saved.autoDownload),
         };
@@ -316,8 +246,6 @@ export async function getBridgeConfig(): Promise<BridgeConfig> {
     if (raw) {
       const saved = JSON.parse(raw) as Partial<BridgeConfig>;
       return {
-        mode: saved.mode ?? defaults.mode,
-        cloudRelayUrl: saved.cloudRelayUrl !== undefined ? normalizeRelayUrl(saved.cloudRelayUrl) : defaults.cloudRelayUrl,
         lanRelayUrl: saved.lanRelayUrl !== undefined ? normalizeRelayUrl(saved.lanRelayUrl) : defaults.lanRelayUrl,
         autoDownload: Boolean(saved.autoDownload),
       };
@@ -331,12 +259,10 @@ export async function getBridgeConfig(): Promise<BridgeConfig> {
 export async function setBridgeConfig(patch: Partial<BridgeConfig>): Promise<BridgeConfig> {
   const current = await getBridgeConfig();
   const next: BridgeConfig = {
-    mode: patch.mode ?? current.mode,
-    cloudRelayUrl: patch.cloudRelayUrl !== undefined ? normalizeRelayUrl(patch.cloudRelayUrl) : current.cloudRelayUrl,
     lanRelayUrl: patch.lanRelayUrl !== undefined ? normalizeRelayUrl(patch.lanRelayUrl) : current.lanRelayUrl,
     autoDownload: patch.autoDownload !== undefined ? Boolean(patch.autoDownload) : current.autoDownload,
   };
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       await browser.storage.local.set({ [BRIDGE_CONFIG_KEY]: next });
     } catch {
@@ -367,15 +293,33 @@ export function subscribeToBridgeStorage(callbacks: {
   onFilesChanged?(): void;
   onConfig?(config: BridgeConfig): void;
 }): () => void {
+  let lastStateSignature = '';
+  const emitState = (state: BridgeSessionState) => {
+    const signature = [
+      state.sessionId,
+      state.bridgeUrl,
+      state.transportMode,
+      state.connectionState,
+      state.peerConnected ? 1 : 0,
+      state.transferProgress,
+      state.activeFileName,
+      state.lastError,
+      state.updatedAt,
+    ].join('|');
+    if (signature === lastStateSignature) return;
+    lastStateSignature = signature;
+    callbacks.onState?.(state);
+  };
+
   const listener: StorageListener = (changes) => {
     const state = changes[BRIDGE_STATE_KEY]?.newValue as BridgeSessionState | undefined;
-    if (state) callbacks.onState?.(state);
+    if (state) emitState(state);
     if (changes[RECEIVED_FILES_PULSE_KEY]) callbacks.onFilesChanged?.();
     const cfg = changes[BRIDGE_CONFIG_KEY]?.newValue as BridgeConfig | undefined;
     if (cfg) callbacks.onConfig?.(cfg);
   };
   let subscribed = false;
-  if (hasBrowserStorage() || hasChromeStorage()) {
+  if (hasExtensionStorage()) {
     try {
       browser.storage.onChanged.addListener(listener);
       subscribed = true;
@@ -385,7 +329,7 @@ export function subscribeToBridgeStorage(callbacks: {
   }
   const onRuntimeMsg = (msg: RuntimeMessage) => {
     if (msg?.type === 'BRIDGE_STATE_CHANGED' && msg.bridgeState) {
-      callbacks.onState?.(msg.bridgeState);
+      emitState(msg.bridgeState);
     } else if (msg?.type === 'RECEIVED_FILES_CHANGED') {
       callbacks.onFilesChanged?.();
     }

@@ -125,7 +125,7 @@ function connectionBadge(state: SenderConnectionState, peerConnected: boolean): 
     return { text: 'Waiting for laptop…', color: '#facc15', bg: 'rgba(113, 88, 12, 0.4)' };
   }
   if (state === 'http_fallback') {
-    return { text: 'HTTPS relay fallback active', color: '#93c5fd', bg: 'rgba(30, 58, 138, 0.45)' };
+    return { text: 'HTTP relay fallback active', color: '#93c5fd', bg: 'rgba(30, 58, 138, 0.45)' };
   }
   if (state === 'reconnecting') {
     return { text: 'Reconnecting to relay…', color: '#fdba74', bg: 'rgba(124, 45, 18, 0.45)' };
@@ -142,6 +142,7 @@ function App() {
 
   const [connState, setConnState] = useState<SenderConnectionState>('connecting');
   const [peerConnected, setPeerConnected] = useState(false);
+  const [invalidKey, setInvalidKey] = useState(false);
   const [optimizePhotos, setOptimizePhotos] = useState(true);
   const [busy, setBusy] = useState(false);
   const [items, setItems] = useState<TransferItem[]>([]);
@@ -153,8 +154,10 @@ function App() {
     try {
       rawKey = base64UrlToBytes(keyBase64);
     } catch {
+      setInvalidKey(true);
       return;
     }
+    setInvalidKey(false);
 
     const client = new BridgeSenderClient({
       relayUrl,
@@ -238,7 +241,7 @@ function App() {
     }
   }
 
-  if (!sessionId || !keyBase64) {
+  if (!sessionId || !keyBase64 || invalidKey) {
     return (
       <main style={pageStyle}>
         <section style={cardStyle}>

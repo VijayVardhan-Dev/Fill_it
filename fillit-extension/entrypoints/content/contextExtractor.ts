@@ -32,13 +32,17 @@ function addUnique(items: string[], value: string | null | undefined): void {
   }
 }
 
-/** Resolve ARIA references in the field's tree, including Shadow Roots. */
-function getReferencedText(field: FillableField, id: string): string | null {
+/** Resolve ARIA element references in the field's tree, including Shadow Roots. */
+function getReferencedElement(field: FillableField, id: string): HTMLElement | null {
   const root = field.getRootNode();
   if (root && ((root as Node).nodeType === Node.DOCUMENT_NODE || (root as Node).nodeType === Node.DOCUMENT_FRAGMENT_NODE)) {
-    return (root as Document | ShadowRoot).getElementById(id)?.textContent ?? null;
+    return (root as Document | ShadowRoot).getElementById(id);
   }
-  return field.ownerDocument.getElementById(id)?.textContent ?? null;
+  return field.ownerDocument.getElementById(id);
+}
+
+function getReferencedText(field: FillableField, id: string): string | null {
+  return getReferencedElement(field, id)?.textContent ?? null;
 }
 
 function getExplicitText(field: FillableField): string[] {
@@ -135,10 +139,10 @@ function getHelperAndErrorText(field: FillableField): { helperText: string[]; er
   const describedBy = field.getAttribute('aria-describedby');
   if (describedBy) {
     for (const id of describedBy.split(/\s+/)) {
-      const node = getReferencedText(field, id);
+      const target = getReferencedElement(field, id);
+      const node = target?.textContent;
       if (node) {
-        const target = field.ownerDocument.getElementById(id);
-        (target?.matches('[role="alert"], .error, [class*="error" i]') ? errorText : helperText).push(cleanText(node));
+        addUnique(target.matches('[role="alert"], .error, [class*="error" i]') ? errorText : helperText, node);
       }
     }
   }

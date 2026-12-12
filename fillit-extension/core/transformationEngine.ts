@@ -15,8 +15,8 @@ export function transformValue(key: ProfileField | string, raw: string, context:
   const text = prompt(context);
   if (/phone|mobile|telephone|tel/.test(key) || key === 'phoneE164' || key === 'phoneNational') {
     const digits = raw.replace(/[^\d]/g, '');
-    if (key === 'phoneE164' || /international|country code|\+\d/.test(text)) return `+${digits}`;
-    return /digits only|numbers only/.test(text) ? digits.slice(-10) : raw;
+    if (digits && (key === 'phoneE164' || /international|country code|\+\d/.test(text))) return `+${digits}`;
+    return digits && /digits only|numbers only/.test(text) ? digits.slice(-10) : raw;
   }
   if (key === 'cgpa' || key === 'gpa') {
     const numeric = Number.parseFloat(raw);
@@ -25,7 +25,7 @@ export function transformValue(key: ProfileField | string, raw: string, context:
       ? numeric.toFixed(2)
       : String(numeric);
   }
-  if (/salary|ctc|compensation|pay/.test(key) || /salary|ctc|compensation/.test(text)) {
+  if (/salary|ctc|compensation|pay/i.test(key)) {
     const numeric = Number.parseFloat(raw.replace(/[^\d.]/g, ''));
     if (!Number.isFinite(numeric)) return raw;
     if (/annual|yearly|per annum|lpa/.test(text)) return String(numeric);

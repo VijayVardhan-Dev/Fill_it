@@ -195,12 +195,10 @@ export const STANDALONE_BRIDGE_HTML = `<!doctype html>
         const b12=SBOX[s[12]],b13=SBOX[s[1]],b14=SBOX[s[6]],b15=SBOX[s[11]];
         const o=rd*16;
         if (rd<14) {
-          const cols=[[b0,b1,b2,b3],[b4,b5,b6,b7],[b8,b9,b10,b11],[b12,b13,b14,b15]];
-          for (let c=0;c<4;c++) {
-            const [a0,a1,a2,a3]=cols[c], t=a0^a1^a2^a3, i=c*4;
-            s[i]=a0^t^xt(a0^a1)^rk[o+i]; s[i+1]=a1^t^xt(a1^a2)^rk[o+i+1];
-            s[i+2]=a2^t^xt(a2^a3)^rk[o+i+2]; s[i+3]=a3^t^xt(a3^a0)^rk[o+i+3];
-          }
+          let t=b0^b1^b2^b3; s[0]=b0^t^xt(b0^b1)^rk[o]; s[1]=b1^t^xt(b1^b2)^rk[o+1]; s[2]=b2^t^xt(b2^b3)^rk[o+2]; s[3]=b3^t^xt(b3^b0)^rk[o+3];
+          t=b4^b5^b6^b7; s[4]=b4^t^xt(b4^b5)^rk[o+4]; s[5]=b5^t^xt(b5^b6)^rk[o+5]; s[6]=b6^t^xt(b6^b7)^rk[o+6]; s[7]=b7^t^xt(b7^b4)^rk[o+7];
+          t=b8^b9^b10^b11; s[8]=b8^t^xt(b8^b9)^rk[o+8]; s[9]=b9^t^xt(b9^b10)^rk[o+9]; s[10]=b10^t^xt(b10^b11)^rk[o+10]; s[11]=b11^t^xt(b11^b8)^rk[o+11];
+          t=b12^b13^b14^b15; s[12]=b12^t^xt(b12^b13)^rk[o+12]; s[13]=b13^t^xt(b13^b14)^rk[o+13]; s[14]=b14^t^xt(b14^b15)^rk[o+14]; s[15]=b15^t^xt(b15^b12)^rk[o+15];
         } else {
           s[0]=b0^rk[o]; s[1]=b1^rk[o+1]; s[2]=b2^rk[o+2]; s[3]=b3^rk[o+3];
           s[4]=b4^rk[o+4]; s[5]=b5^rk[o+5]; s[6]=b6^rk[o+6]; s[7]=b7^rk[o+7];
@@ -210,8 +208,8 @@ export const STANDALONE_BRIDGE_HTML = `<!doctype html>
       }
       out.set(s);
     }
-    function gfMul(x, y, out) {
-      const z = new Uint8Array(16), v = new Uint8Array(y);
+    function gfMul(x, y, out, z, v) {
+      z.fill(0); v.set(y);
       for (let i=0;i<128;i++) {
         if ((x[i>>3]>>(7-(i&7)))&1) for (let j=0;j<16;j++) z[j]^=v[j];
         const lsb = v[15]&1;
@@ -221,14 +219,14 @@ export const STANDALONE_BRIDGE_HTML = `<!doctype html>
       out.set(z);
     }
     function ghash(h, aad, ct) {
-      const acc=new Uint8Array(16), blk=new Uint8Array(16);
-      const feed=(d)=>{ for(let o=0;o<d.byteLength;o+=16){ const l=Math.min(16,d.byteLength-o); for(let i=0;i<16;i++) blk[i]=i<l?acc[i]^d[o+i]:acc[i]; gfMul(blk,h,acc); } };
+      const acc=new Uint8Array(16), blk=new Uint8Array(16), zs=new Uint8Array(16), vs=new Uint8Array(16);
+      const feed=(d)=>{ for(let o=0;o<d.byteLength;o+=16){ const l=Math.min(16,d.byteLength-o); for(let i=0;i<16;i++) blk[i]=i<l?acc[i]^d[o+i]:acc[i]; gfMul(blk,h,acc,zs,vs); } };
       if (aad.byteLength) feed(aad); if (ct.byteLength) feed(ct);
       const lb=new Uint8Array(16), dv=new DataView(lb.buffer);
       dv.setBigUint64(0, BigInt(aad.byteLength)*8n, false);
       dv.setBigUint64(8, BigInt(ct.byteLength)*8n, false);
       for(let i=0;i<16;i++) blk[i]=acc[i]^lb[i];
-      gfMul(blk,h,acc); return acc;
+      gfMul(blk,h,acc,zs,vs); return acc;
     }
     function inc32(c) { for(let i=15;i>=12;i--){ c[i]=(c[i]+1)&0xff; if(c[i]!==0) break; } }
     function gctr(rk, icb, inp) {
@@ -236,16 +234,23 @@ export const STANDALONE_BRIDGE_HTML = `<!doctype html>
       for(let o=0;o<inp.byteLength;o+=16){ aesBlock(c,rk,ks); const l=Math.min(16,inp.byteLength-o); for(let i=0;i<l;i++) out[o+i]=inp[o+i]^ks[i]; inc32(c); }
       return out;
     }
+    let cachedPureKey = null, cachedRk = null, cachedH = null, subtleKeyPromise = null;
     function pureEncrypt(rawKey, iv, pt, aad) {
-      const rk=expandKey(rawKey), h=new Uint8Array(16); aesBlock(new Uint8Array(16),rk,h);
+      if (cachedPureKey !== rawKey) {
+        cachedPureKey = rawKey;
+        cachedRk = expandKey(rawKey);
+        cachedH = new Uint8Array(16);
+        aesBlock(new Uint8Array(16), cachedRk, cachedH);
+      }
       const j0=new Uint8Array(16); j0.set(iv,0); j0[15]=1;
       const cb=new Uint8Array(j0); inc32(cb);
-      const ct=gctr(rk,cb,pt), tag=gctr(rk,j0,ghash(h,aad,ct));
+      const ct=gctr(cachedRk,cb,pt), tag=gctr(cachedRk,j0,ghash(cachedH,aad,ct));
       const out=new Uint8Array(ct.byteLength+16); out.set(ct,0); out.set(tag,ct.byteLength); return out;
     }
     async function encryptAesGcm(rawKey, iv, pt, aad) {
       if (typeof crypto !== 'undefined' && crypto.subtle) {
-        const k = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt']);
+        if (!subtleKeyPromise) subtleKeyPromise = crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['encrypt']);
+        const k = await subtleKeyPromise;
         const res = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, k, pt);
         return new Uint8Array(res);
       }
@@ -271,7 +276,7 @@ export const STANDALONE_BRIDGE_HTML = `<!doctype html>
         badgeEl.textContent = 'Waiting for laptop…';
         badgeEl.style.color = '#facc15'; badgeEl.style.background = 'rgba(113,88,12,.4)';
       } else if (state === 'http') {
-        badgeEl.textContent = relayUrl.startsWith('https://') ? 'HTTPS relay fallback' : 'HTTP relay fallback';
+        badgeEl.textContent = 'HTTP relay fallback';
         badgeEl.style.color = '#93c5fd'; badgeEl.style.background = 'rgba(30,58,138,.45)';
       } else {
         badgeEl.textContent = 'Reconnecting…';

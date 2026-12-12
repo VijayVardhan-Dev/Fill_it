@@ -107,7 +107,8 @@ export async function readGraph(): Promise<KnowledgeGraph> {
   ]);
   if (!personas.length) {
     const graph = externalGraph ?? createDefaultGraph();
-    await writeGraph(graph);
+    await writeLocalDb(graph);
+    if (!externalGraph) await setStoredGraph(graph);
     return graph;
   }
   const localGraph: KnowledgeGraph = {
@@ -120,7 +121,7 @@ export async function readGraph(): Promise<KnowledgeGraph> {
     learnedFields,
   };
   if (externalGraph && externalGraph.updatedAt > localGraph.updatedAt) {
-    await writeGraph(externalGraph);
+    await writeLocalDb(externalGraph);
     return externalGraph;
   }
   if (!meta) {
@@ -132,12 +133,7 @@ export async function readGraph(): Promise<KnowledgeGraph> {
   return localGraph;
 }
 
-export async function writeGraph(graph: KnowledgeGraph): Promise<void> {
-  const snapshot: KnowledgeGraph = {
-    ...graph,
-    updatedAt: graph.updatedAt || Date.now(),
-    isUserModified: graph.isUserModified ?? false,
-  };
+async function writeLocalDb(snapshot: KnowledgeGraph): Promise<void> {
   await db.transaction('rw', db.personas, db.projects, db.learnedFields, db.graphMeta, async () => {
     await db.personas.clear();
     await db.projects.clear();
@@ -153,6 +149,15 @@ export async function writeGraph(graph: KnowledgeGraph): Promise<void> {
       activePersonaId: snapshot.activePersonaId,
     });
   });
+}
+
+export async function writeGraph(graph: KnowledgeGraph): Promise<void> {
+  const snapshot: KnowledgeGraph = {
+    ...graph,
+    updatedAt: graph.updatedAt || Date.now(),
+    isUserModified: graph.isUserModified ?? false,
+  };
+  await writeLocalDb(snapshot);
   await setStoredGraph(snapshot);
 }
 

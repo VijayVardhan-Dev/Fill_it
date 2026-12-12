@@ -1,6 +1,5 @@
 import { createUuid } from './aesGcm';
 import { db, type StoredReceivedFile, type StoredVaultDocument } from './db';
-import { generateSeedDocuments } from './fileSeedGenerator';
 import { base64ToBytes, bytesToBase64 } from './pipeBridge';
 import type { ReceivedFileMeta, SerializedBridgeFile, VaultDocument, VaultFileMeta } from './types';
 
@@ -86,21 +85,25 @@ export async function ensureVaultSeeded(): Promise<VaultFileMeta[]> {
     }
 
     const legacy = await readLegacyDocuments();
-    const records: StoredVaultDocument[] = legacy.length > 0
-      ? legacy.map((doc) => {
-          const blob = dataUrlToBlob(doc.dataUrl, doc.mimeType);
-          return {
-            id: doc.id || createUuid(),
-            name: doc.name,
-            mimeType: doc.mimeType || blob.type || 'application/octet-stream',
-            size: blob.size || doc.size,
-            category: doc.category || 'Document',
-            createdAt: doc.createdAt || Date.now(),
-            updatedAt: doc.updatedAt || Date.now(),
-            blob,
-          };
-        })
-      : await generateSeedDocuments();
+    let records: StoredVaultDocument[];
+    if (legacy.length > 0) {
+      records = legacy.map((doc) => {
+        const blob = dataUrlToBlob(doc.dataUrl, doc.mimeType);
+        return {
+          id: doc.id || createUuid(),
+          name: doc.name,
+          mimeType: doc.mimeType || blob.type || 'application/octet-stream',
+          size: blob.size || doc.size,
+          category: doc.category || 'Document',
+          createdAt: doc.createdAt || Date.now(),
+          updatedAt: doc.updatedAt || Date.now(),
+          blob,
+        };
+      });
+    } else {
+      const { generateSeedDocuments } = await import('./fileSeedGenerator');
+      records = await generateSeedDocuments();
+    }
 
     await db.transaction('rw', db.vaultDocuments, async () => {
       const count = await db.vaultDocuments.count();
@@ -129,13 +132,14 @@ export async function saveVaultFileBlob(input: {
   blob: Blob;
 }): Promise<VaultFileMeta> {
   const now = Date.now();
+  const existing = input.id ? await db.vaultDocuments.get(input.id) : undefined;
   const record: StoredVaultDocument = {
     id: input.id ?? createUuid(),
     name: input.name,
     mimeType: input.mimeType || input.blob.type || 'application/octet-stream',
     size: input.blob.size,
     category: input.category || 'Document',
-    createdAt: now,
+    createdAt: existing?.createdAt ?? now,
     updatedAt: now,
     blob: input.blob,
   };

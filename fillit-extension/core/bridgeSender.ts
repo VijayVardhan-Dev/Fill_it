@@ -1,7 +1,6 @@
 import { createUuid } from './aesGcm.ts';
 import {
   BRIDGE_CHUNK_SIZE,
-  bytesToBase64,
   encodeChunkFrame,
   encryptManifest,
   toWebSocketUrl,
@@ -39,6 +38,7 @@ export class BridgeSenderClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private openTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
+  private pollAbort: AbortController | null = null;
   private pendingAcks = new Map<string, PendingAck>();
   private readyResolvers: Array<() => void> = [];
 
@@ -90,6 +90,8 @@ export class BridgeSenderClient {
     this.pollTimer = null;
     this.reconnectTimer = null;
     this.openTimer = null;
+    this.pollAbort?.abort();
+    this.pollAbort = null;
     try {
       this.ws?.close();
     } catch {
@@ -166,6 +168,10 @@ export class BridgeSenderClient {
     this.openTimer = openTimeout;
 
     ws.onopen = () => {
+      if (this.closed || this.ws !== ws) {
+        try { ws.close(); } catch { /* ignore */ }
+        return;
+      }
       opened = true;
       clearTimeout(openTimeout);
       if (this.openTimer === openTimeout) this.openTimer = null;
@@ -189,12 +195,14 @@ export class BridgeSenderClient {
     };
 
     ws.onmessage = (event) => {
+      if (this.closed || this.ws !== ws) return;
       if (typeof event.data === 'string') {
         this.handleControlMessage(event.data);
       }
     };
 
     ws.onerror = () => {
+      if (this.closed || this.ws !== ws) return;
       if (!opened) {
         clearTimeout(openTimeout);
         this.startHttpFallback();
@@ -207,7 +215,7 @@ export class BridgeSenderClient {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (this.closed || this.useHttpFallback) return;
+      if (this.closed || this.ws !== ws || this.useHttpFallback) return;
       this.reconnectAttempts++;
       if (this.reconnectAttempts >= 3) {
         this.startHttpFallback();
@@ -231,9 +239,12 @@ export class BridgeSenderClient {
   private schedulePoll(): void {
     if (this.closed || !this.useHttpFallback) return;
     this.pollTimer = setTimeout(async () => {
+      const controller = new AbortController();
+      this.pollAbort = controller;
       try {
         const res = await fetch(
           `${this.relayUrl}/api/bridge/${encodeURIComponent(this.sessionId)}/poll?role=sender&after=${this.pollSeq}&wait=8000`,
+          { signal: controller.signal },
         );
         if (res.ok) {
           const data = await res.json() as {
@@ -271,15 +282,20 @@ export class BridgeSenderClient {
     }
   }
 
+  private static toExactBuffer(bytes: Uint8Array): ArrayBuffer {
+    if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes.buffer;
+    }
+    return bytes.slice().buffer;
+  }
+
   private async sendBinaryViaHttp(bytes: Uint8Array): Promise<void> {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
     const res = await fetch(
       `${this.relayUrl}/api/bridge/${encodeURIComponent(this.sessionId)}/chunk?role=sender`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: copy.buffer,
+        body: BridgeSenderClient.toExactBuffer(bytes),
       },
     );
     if (!res.ok) {
@@ -303,13 +319,11 @@ export class BridgeSenderClient {
     if (!this.useHttpFallback && this.ws?.readyState === WebSocket.OPEN) {
       while (this.ws.bufferedAmount > 2 * 1024 * 1024) {
         await new Promise((r) => setTimeout(r, 25));
-        if (this.ws.readyState !== WebSocket.OPEN) break;
+        if (this.ws.readyState !== WebSocket.OPEN || this.closed) break;
       }
-      if (this.ws.readyState === WebSocket.OPEN) {
+      if (!this.closed && this.ws.readyState === WebSocket.OPEN) {
         try {
-          const copy = new Uint8Array(frame.byteLength);
-          copy.set(frame);
-          this.ws.send(copy.buffer);
+          this.ws.send(BridgeSenderClient.toExactBuffer(frame));
           return;
         } catch {
           // Fall through to HTTP chunk upload
@@ -354,6 +368,7 @@ export class BridgeSenderClient {
       });
 
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (this.closed) throw new Error('Bridge sender closed.');
         const start = chunkIndex * BRIDGE_CHUNK_SIZE;
         const end = Math.min(file.size, start + BRIDGE_CHUNK_SIZE);
         const slice = file.size === 0

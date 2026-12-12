@@ -145,11 +145,7 @@ export interface KnowledgeGraph {
   learnedFields: LearnedField[];
 }
 
-export type BridgeMode = 'auto' | 'cloud' | 'lan';
-
 export interface BridgeConfig {
-  mode: BridgeMode;
-  cloudRelayUrl: string;
   lanRelayUrl: string;
   autoDownload: boolean;
 }
@@ -168,7 +164,7 @@ export interface BridgeSessionState {
   keyBase64: string;
   relayUrl: string;
   bridgeUrl: string;
-  transportMode: 'cloud' | 'lan' | 'unconfigured';
+  transportMode: 'lan' | 'unconfigured';
   connectionState: BridgeConnectionState;
   peerConnected: boolean;
   transferProgress: number;
@@ -236,11 +232,6 @@ export type MessageType =
 export interface SaveLearnedFieldMessage {
   type: 'SAVE_LEARNED_FIELD';
   field: Omit<LearnedField, 'id' | 'createdAt' | 'updatedAt'>;
-}
-
-export interface UpdateGraphMessage {
-  type: 'UPDATE_GRAPH';
-  graph: KnowledgeGraph;
 }
 
 export interface RuntimeMessage {

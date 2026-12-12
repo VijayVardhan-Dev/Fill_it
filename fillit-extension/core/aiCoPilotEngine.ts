@@ -1,4 +1,4 @@
-import { getAiConfig } from './storageBridge';
+import { getAiConfig } from './storageBridge.ts';
 import type {
   AiFieldExplanation,
   KnowledgeGraph,
@@ -43,9 +43,13 @@ function fieldLabel(packet: PageContextPacket): string {
 export function synthesizeFieldExplanation(packet: PageContextPacket, graph: KnowledgeGraph): AiFieldExplanation {
   const label = fieldLabel(packet);
   const persona = activePersona(graph);
-  const relatedProject = graph.projects.find((project) =>
-    `${project.name} ${project.description} ${project.technologies.join(' ')}`.toLowerCase().includes(label.toLowerCase().split(' ')[0] ?? ''),
-  );
+  const keywords = label.toLowerCase().split(/\s+/).filter((word) => word.length >= 3);
+  const relatedProject = keywords.length
+    ? graph.projects.find((project) => {
+        const haystack = `${project.name} ${project.description} ${project.technologies.join(' ')}`.toLowerCase();
+        return keywords.some((word) => haystack.includes(word));
+      })
+    : undefined;
   return {
     summary: `${label} asks for a professional response tailored to ${packet.pageTitle || 'this application'}.`,
     whatToWrite: relatedProject
@@ -76,8 +80,18 @@ function localDrafts(prompt: string, graph: KnowledgeGraph, refinement?: Runtime
   return drafts;
 }
 
+function localResumeParse(resumeText: string): Partial<Persona['profile']> {
+  const lines = resumeText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return {
+    fullName: lines[0] ?? '',
+    bio: lines.slice(1, 4).join(' '),
+    email: lines.find((line) => /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(line)) ?? '',
+    phone: lines.find((line) => /\+?\d[\d\s().-]{7,}/.test(line)) ?? '',
+  };
+}
+
 function canUseRuntime(): boolean {
-  return typeof browser !== 'undefined' && Boolean(browser.runtime?.sendMessage) && !['localhost', '127.0.0.1'].includes(location.hostname);
+  return typeof browser !== 'undefined' && Boolean(browser.runtime?.sendMessage);
 }
 
 async function request(message: RuntimeMessage, local: () => Promise<unknown>): Promise<unknown> {
@@ -100,15 +114,7 @@ export async function generateTextareaDrafts(prompt: string, graph: KnowledgeGra
 }
 
 export async function parseResumeText(resumeText: string): Promise<Partial<Persona['profile']>> {
-  return request({ type: 'PARSE_RESUME_TEXT', resumeText }, async () => {
-    const lines = resumeText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    return {
-      fullName: lines[0] ?? '',
-      bio: lines.slice(1, 4).join(' '),
-      email: lines.find((line) => /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(line)) ?? '',
-      phone: lines.find((line) => /\+?\d[\d\s().-]{7,}/.test(line)) ?? '',
-    };
-  }) as Promise<Partial<Persona['profile']>>;
+  return request({ type: 'PARSE_RESUME_TEXT', resumeText }, async () => localResumeParse(resumeText)) as Promise<Partial<Persona['profile']>>;
 }
 
 export async function executeLiveAi(
@@ -119,6 +125,7 @@ export async function executeLiveAi(
   if (config.provider === 'local' || !config.apiKey) {
     if (message.type === 'ASK_AI_COPILOT' && message.packet) return synthesizeFieldExplanation(message.packet, graph);
     if (message.type === 'GENERATE_TEXTAREA_DRAFTS') return localDrafts(message.prompt ?? '', graph, message.refinement);
+    if (message.type === 'PARSE_RESUME_TEXT') return localResumeParse(message.resumeText ?? '');
     return {};
   }
   const system = `You are FillIt, a concise professional writing copilot. Never request or infer secrets. Use only this safe profile context:\n${profileContext(graph)}`;
@@ -148,11 +155,17 @@ export async function executeLiveAi(
 }
 
 function parseAiPayload(value: string): AiFieldExplanation | TextareaDraft[] | Partial<Persona['profile']> {
-  const start = value.indexOf('{');
-  const arrayStart = value.indexOf('[');
-  const json = start >= 0 && (arrayStart < 0 || start < arrayStart) ? value.slice(start) : value.slice(arrayStart);
+  const cleaned = value.replace(/```(?:json)?/gi, '').replace(/```/g, '').trim();
+  const objStart = cleaned.indexOf('{');
+  const arrStart = cleaned.indexOf('[');
+  const useObj = objStart >= 0 && (arrStart < 0 || objStart < arrStart);
+  const start = useObj ? objStart : arrStart;
+  const end = useObj ? cleaned.lastIndexOf('}') : cleaned.lastIndexOf(']');
+  if (start < 0 || end < start) {
+    throw new Error('The AI provider returned an unreadable response.');
+  }
   try {
-    return JSON.parse(json.replace(/```json|```/g, '').trim()) as AiFieldExplanation | TextareaDraft[] | Partial<Persona['profile']>;
+    return JSON.parse(cleaned.slice(start, end + 1)) as AiFieldExplanation | TextareaDraft[] | Partial<Persona['profile']>;
   } catch {
     throw new Error('The AI provider returned an unreadable response.');
   }

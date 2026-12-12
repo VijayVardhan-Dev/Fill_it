@@ -114,6 +114,7 @@ function attachWsConnection(socket, head, handlers) {
   };
 
   socket.on('data', (chunk) => {
+    if (closed) return;
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 2) {
       const b0 = buffer[0];
@@ -408,8 +409,8 @@ export function createNodeRelay(options = {}) {
       let matching = room.events.filter((e) => e.targetRole === role && e.seq > after);
       if (matching.length === 0 && waitMs > 0) {
         await new Promise((resolve) => {
-          const waiter = { role, resolve: () => { clearTimeout(timer); resolve(); } };
-          const timer = setTimeout(() => {
+          const waiter = { role, timer: null, resolve: () => { clearTimeout(waiter.timer); resolve(); } };
+          waiter.timer = setTimeout(() => {
             room.waiters.delete(waiter);
             resolve();
           }, waitMs);
@@ -523,6 +524,8 @@ export function createNodeRelay(options = {}) {
   function close() {
     clearInterval(cleanupInterval);
     for (const room of rooms.values()) {
+      for (const waiter of room.waiters) waiter.resolve();
+      room.waiters.clear();
       for (const s of room.receivers) s.close(1001);
       for (const s of room.senders) s.close(1001);
     }

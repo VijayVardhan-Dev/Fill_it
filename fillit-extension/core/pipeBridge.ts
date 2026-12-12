@@ -6,11 +6,6 @@ const CHUNK_MAGIC = new Uint8Array([0x46, 0x4c, 0x43, 0x31]); // "FLC1"
 const TRANSFER_ID_BYTES = 36;
 const CHUNK_HEADER_BYTES = 4 + TRANSFER_ID_BYTES + 4 + 4; // 48 bytes
 
-export interface EncryptedFilePayload {
-  file: File;
-  iv: Uint8Array;
-}
-
 export interface TransferManifest {
   transferId: string;
   name: string;
@@ -32,20 +27,12 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  const step = 0x8000;
-  for (let i = 0; i < bytes.byteLength; i += step) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + step));
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 export function base64UrlToBytes(value: string): Uint8Array {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
-  const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
+  return base64ToBytes(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='));
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -116,7 +103,14 @@ export async function decryptManifest(
   const ciphertext = combined.subarray(IV_LENGTH);
   const plaintext = await decryptAesGcm(rawKey, iv, ciphertext, manifestAad(transferId));
   const parsed = JSON.parse(textDecoder.decode(plaintext)) as Partial<TransferManifest>;
-  if (!parsed.transferId || parsed.transferId !== transferId || !parsed.name || typeof parsed.totalChunks !== 'number') {
+  if (
+    !parsed.transferId ||
+    parsed.transferId !== transferId ||
+    !parsed.name ||
+    typeof parsed.totalChunks !== 'number' ||
+    !Number.isInteger(parsed.totalChunks) ||
+    parsed.totalChunks < 1
+  ) {
     throw new Error('Transfer manifest failed integrity validation.');
   }
   return {
@@ -189,49 +183,6 @@ export async function decodeChunkFrame(
   return { transferId, chunkIndex, totalChunks, plaintext };
 }
 
-export async function encryptFile(file: File, rawKey: Uint8Array): Promise<Uint8Array> {
-  const iv = randomBytes(IV_LENGTH);
-  const metadata = textEncoder.encode(JSON.stringify({
-    name: file.name,
-    type: file.type || 'application/octet-stream',
-    lastModified: file.lastModified,
-  }));
-  const content = new Uint8Array(await file.arrayBuffer());
-  const payload = new Uint8Array(4 + metadata.byteLength + content.byteLength);
-  new DataView(payload.buffer).setUint32(0, metadata.byteLength);
-  payload.set(metadata, 4);
-  payload.set(content, 4 + metadata.byteLength);
-  const ciphertext = await encryptAesGcm(rawKey, iv, payload);
-  const result = new Uint8Array(iv.byteLength + ciphertext.byteLength);
-  result.set(iv, 0);
-  result.set(ciphertext, iv.byteLength);
-  return result;
-}
-
-export async function decryptFile(payload: ArrayBuffer, keyBase64: string): Promise<File> {
-  const bytes = new Uint8Array(payload);
-  if (bytes.byteLength <= IV_LENGTH + 16) throw new Error('The encrypted file payload is empty.');
-  const iv = bytes.subarray(0, IV_LENGTH);
-  const ciphertext = bytes.subarray(IV_LENGTH);
-  const rawKey = base64UrlToBytes(keyBase64);
-  const plaintext = await decryptAesGcm(rawKey, iv, ciphertext);
-  if (plaintext.byteLength < 4) throw new Error('The encrypted file metadata is invalid.');
-  const metadataLength = new DataView(plaintext.buffer, plaintext.byteOffset, 4).getUint32(0);
-  const metadataEnd = 4 + metadataLength;
-  if (metadataEnd > plaintext.byteLength) throw new Error('The encrypted file metadata is truncated.');
-  const metadata = JSON.parse(textDecoder.decode(plaintext.subarray(4, metadataEnd))) as {
-    name?: string;
-    type?: string;
-    lastModified?: number;
-  };
-  if (!metadata.name) throw new Error('The encrypted file has no filename.');
-  const fileBytes = new Uint8Array(plaintext.subarray(metadataEnd));
-  return new File([fileBytes], metadata.name, {
-    type: metadata.type || 'application/octet-stream',
-    lastModified: metadata.lastModified,
-  });
-}
-
 export function buildBridgeShareUrl(params: {
   baseUrl: string;
   bridgePath: string;
@@ -252,7 +203,8 @@ export function normalizeRelayUrl(raw: string | undefined | null): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '');
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+  // Same-Wi-Fi LAN relays serve plain HTTP by default.
+  return `http://${trimmed}`;
 }
 
 export function toWebSocketUrl(httpUrl: string, path: string): string {

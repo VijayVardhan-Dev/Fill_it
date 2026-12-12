@@ -126,16 +126,29 @@ async function imageBlobToPdf(
   };
 }
 
+const MIME_EXTENSION_MAP: Record<string, string[]> = {
+  'image/jpeg': ['.jpg', '.jpeg'],
+  'image/png': ['.png'],
+  'image/webp': ['.webp'],
+  'image/gif': ['.gif'],
+  'image/bmp': ['.bmp'],
+  'application/pdf': ['.pdf'],
+};
+
 function isFormatAccepted(allowedFormats: string[], mimeType: string, name: string): boolean {
   if (!allowedFormats.length) return true;
-  const extension = name.split('.').pop()?.toLowerCase() ?? '';
-  const altJpeg = (extension === 'jpg' || extension === 'jpeg') ? ['.jpg', '.jpeg'] : [];
-  return allowedFormats.some((format) =>
-    format === mimeType ||
-    format === `.${extension}` ||
-    (mimeType === 'image/jpeg' && altJpeg.includes(format)) ||
-    (format.endsWith('/*') && mimeType.startsWith(format.slice(0, -1))),
-  );
+  const dotIndex = name.lastIndexOf('.');
+  const extension = dotIndex > 0 ? name.slice(dotIndex + 1).toLowerCase() : '';
+  const mimeExts = MIME_EXTENSION_MAP[mimeType] ?? [];
+  return allowedFormats.some((rawFormat) => {
+    const format = rawFormat.trim().toLowerCase();
+    return (
+      format === mimeType ||
+      (extension && format === `.${extension}`) ||
+      mimeExts.includes(format) ||
+      (format.endsWith('/*') && mimeType.startsWith(format.slice(0, -1)))
+    );
+  });
 }
 
 function normalizeAcceptedJpgName(allowedFormats: string[], name: string): string {

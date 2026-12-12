@@ -1,5 +1,4 @@
-import { mockPersonas } from './mockKnowledgeGraph';
-import { transformValue } from './transformationEngine';
+import { transformValue } from './transformationEngine.ts';
 import type { FieldContext, KnowledgeGraph, Persona, ProfileField, SuggestionOption } from './types';
 
 interface MatchRule {
@@ -73,13 +72,13 @@ function inferProfileField(context: FieldContext): ProfileField | undefined {
   if (inputType === 'email') return 'email';
   if (inputType === 'tel') return 'phone';
   if (inputType === 'date') {
-    const dateContext = context.explicitText.join(' ').toLowerCase();
+    const dateContext = [...context.explicitText, ...context.nearbyText, context.name, context.id].join(' ').toLowerCase();
     if (/birth|birthday|\bdob\b/.test(dateContext)) return 'dateOfBirth';
     if (/graduat|completion|degree/.test(dateContext)) return 'graduationDate';
     return 'startDate';
   }
   if (inputType === 'url') {
-    const all = context.explicitText.join(' ').toLowerCase();
+    const all = [...context.explicitText, ...context.nearbyText, context.name, context.id].join(' ').toLowerCase();
     if (all.includes('github')) return 'github';
     if (all.includes('linkedin')) return 'linkedin';
     if (all.includes('portfolio')) return 'portfolio';
@@ -118,17 +117,25 @@ export function matchGraph(context: FieldContext, graph: KnowledgeGraph, persona
   const persona = graph.personas.find((item) => item.id === personaId) ?? graph.personas[0];
   if (!persona) return [];
   const suggestions = matchField(context, persona);
-  const learned = graph.learnedFields
-    .filter((item) => item.personaId === persona.id)
-    .filter((item) => [...context.explicitText, context.name, context.id].some((text) => text.toLowerCase().includes(item.label.toLowerCase()) || item.label.toLowerCase().includes(text.toLowerCase())))
-    .map((item) => ({
-      id: `learned-${item.id}`,
-      label: item.label,
-      value: transformValue(item.label, item.value, context),
-      source: 'Learned field',
-      personaId: item.personaId,
-      kind: 'learned' as const,
-    }));
+  const fieldTokens = [...context.explicitText, context.name, context.id]
+    .map((text) => text.trim().toLowerCase())
+    .filter((text) => text.length >= 2);
+  const learned = fieldTokens.length
+    ? graph.learnedFields
+      .filter((item) => item.personaId === persona.id)
+      .filter((item) => {
+        const label = item.label.trim().toLowerCase();
+        return label.length >= 2 && fieldTokens.some((text) => text.includes(label) || label.includes(text));
+      })
+      .map((item) => ({
+        id: `learned-${item.id}`,
+        label: item.label,
+        value: transformValue(item.label, item.value, context),
+        source: 'Learned field',
+        personaId: item.personaId,
+        kind: 'learned' as const,
+      }))
+    : [];
   const projects = getProjectPrompt(context)
     ? graph.projects.map((project) => ({
       id: `project-${project.id}`,
@@ -141,9 +148,4 @@ export function matchGraph(context: FieldContext, graph: KnowledgeGraph, persona
     }))
     : [];
   return [...learned, ...projects, ...suggestions];
-}
-
-/** Useful for callers that need the Sprint 1 personas without importing the data module. */
-export function getDefaultPersona(): Persona {
-  return mockPersonas[0]!;
 }

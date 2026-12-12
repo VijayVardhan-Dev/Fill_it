@@ -35,11 +35,6 @@
 .vault-import-actions button { min-height: 28px; padding: 7px 10px; color: white; background: #536be2; border: 0; border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: 600; }
 .vault-import-actions button:disabled { opacity: .45; cursor: not-allowed; }
 .vault-import-actions span { color: #72d6a5; font: 10px 'JetBrains Mono', monospace; }
-.vault-bridge { display: grid; place-items: center; padding: 32px; }
-.vault-bridge .vault-card { width: min(520px, 100%); }
-.vault-bridge h1 { margin: 0 0 12px; font-size: 24px; font-weight: 500; }
-.vault-bridge .vault-persona { margin-top: 8px; border-color: #30323c; }
-.vault-bridge input[type=file] { color: #b1b5c0; font-size: 11px; }
 .vault-bridge-panel { display: grid; grid-template-columns: 220px 1fr; gap: 24px; align-items: start; }
 .vault-bridge-qr-col { display: grid; justify-items: center; gap: 10px; text-align: center; }
 .vault-qr-canvas { width: 176px; height: 176px; border-radius: 10px; background: #fff; padding: 6px; }

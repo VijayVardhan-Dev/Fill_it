@@ -77,26 +77,30 @@ function aes256EncryptBlock(input: Uint8Array, roundKeys: Uint8Array, out: Uint8
 
     const rkOffset = round * 16;
     if (round < 14) {
-      // MixColumns + AddRoundKey
-      const cols: [number, number, number, number][] = [
-        [b0, b1, b2, b3],
-        [b4, b5, b6, b7],
-        [b8, b9, b10, b11],
-        [b12, b13, b14, b15],
-      ];
-      for (let c = 0; c < 4; c++) {
-        const col = cols[c]!;
-        const a0 = col[0];
-        const a1 = col[1];
-        const a2 = col[2];
-        const a3 = col[3];
-        const t = a0 ^ a1 ^ a2 ^ a3;
-        const idx = c * 4;
-        s[idx] = a0 ^ t ^ xtime(a0 ^ a1) ^ roundKeys[rkOffset + idx]!;
-        s[idx + 1] = a1 ^ t ^ xtime(a1 ^ a2) ^ roundKeys[rkOffset + idx + 1]!;
-        s[idx + 2] = a2 ^ t ^ xtime(a2 ^ a3) ^ roundKeys[rkOffset + idx + 2]!;
-        s[idx + 3] = a3 ^ t ^ xtime(a3 ^ a0) ^ roundKeys[rkOffset + idx + 3]!;
-      }
+      // MixColumns + AddRoundKey (unrolled to avoid per-block array allocations)
+      let t = b0 ^ b1 ^ b2 ^ b3;
+      s[0] = b0 ^ t ^ xtime(b0 ^ b1) ^ roundKeys[rkOffset]!;
+      s[1] = b1 ^ t ^ xtime(b1 ^ b2) ^ roundKeys[rkOffset + 1]!;
+      s[2] = b2 ^ t ^ xtime(b2 ^ b3) ^ roundKeys[rkOffset + 2]!;
+      s[3] = b3 ^ t ^ xtime(b3 ^ b0) ^ roundKeys[rkOffset + 3]!;
+
+      t = b4 ^ b5 ^ b6 ^ b7;
+      s[4] = b4 ^ t ^ xtime(b4 ^ b5) ^ roundKeys[rkOffset + 4]!;
+      s[5] = b5 ^ t ^ xtime(b5 ^ b6) ^ roundKeys[rkOffset + 5]!;
+      s[6] = b6 ^ t ^ xtime(b6 ^ b7) ^ roundKeys[rkOffset + 6]!;
+      s[7] = b7 ^ t ^ xtime(b7 ^ b4) ^ roundKeys[rkOffset + 7]!;
+
+      t = b8 ^ b9 ^ b10 ^ b11;
+      s[8] = b8 ^ t ^ xtime(b8 ^ b9) ^ roundKeys[rkOffset + 8]!;
+      s[9] = b9 ^ t ^ xtime(b9 ^ b10) ^ roundKeys[rkOffset + 9]!;
+      s[10] = b10 ^ t ^ xtime(b10 ^ b11) ^ roundKeys[rkOffset + 10]!;
+      s[11] = b11 ^ t ^ xtime(b11 ^ b8) ^ roundKeys[rkOffset + 11]!;
+
+      t = b12 ^ b13 ^ b14 ^ b15;
+      s[12] = b12 ^ t ^ xtime(b12 ^ b13) ^ roundKeys[rkOffset + 12]!;
+      s[13] = b13 ^ t ^ xtime(b13 ^ b14) ^ roundKeys[rkOffset + 13]!;
+      s[14] = b14 ^ t ^ xtime(b14 ^ b15) ^ roundKeys[rkOffset + 14]!;
+      s[15] = b15 ^ t ^ xtime(b15 ^ b12) ^ roundKeys[rkOffset + 15]!;
     } else {
       s[0] = b0 ^ roundKeys[rkOffset]!;
       s[1] = b1 ^ roundKeys[rkOffset + 1]!;
@@ -120,28 +124,30 @@ function aes256EncryptBlock(input: Uint8Array, roundKeys: Uint8Array, out: Uint8
 }
 
 // Multiply X and Y in GF(2^128) using NIST SP 800-38D Algorithm 1.
-function gfMul(x: Uint8Array, y: Uint8Array, out: Uint8Array): void {
-  const z = new Uint8Array(16);
-  const v = new Uint8Array(y);
+function gfMul(x: Uint8Array, y: Uint8Array, out: Uint8Array, zScratch: Uint8Array, vScratch: Uint8Array): void {
+  zScratch.fill(0);
+  vScratch.set(y);
 
   for (let i = 0; i < 128; i++) {
     const bit = (x[i >> 3]! >> (7 - (i & 7))) & 1;
     if (bit) {
-      for (let j = 0; j < 16; j++) z[j] = z[j]! ^ v[j]!;
+      for (let j = 0; j < 16; j++) zScratch[j] = zScratch[j]! ^ vScratch[j]!;
     }
-    const lsb = v[15]! & 1;
+    const lsb = vScratch[15]! & 1;
     for (let j = 15; j > 0; j--) {
-      v[j] = (v[j]! >>> 1) | ((v[j - 1]! & 1) << 7);
+      vScratch[j] = (vScratch[j]! >>> 1) | ((vScratch[j - 1]! & 1) << 7);
     }
-    v[0] = v[0]! >>> 1;
-    if (lsb) v[0] = v[0]! ^ 0xe1;
+    vScratch[0] = vScratch[0]! >>> 1;
+    if (lsb) vScratch[0] = vScratch[0]! ^ 0xe1;
   }
-  out.set(z);
+  out.set(zScratch);
 }
 
 function ghash(h: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
   const acc = new Uint8Array(16);
   const block = new Uint8Array(16);
+  const zScratch = new Uint8Array(16);
+  const vScratch = new Uint8Array(16);
 
   const feed = (data: Uint8Array) => {
     for (let offset = 0; offset < data.byteLength; offset += 16) {
@@ -149,7 +155,7 @@ function ghash(h: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Uint8Arr
       for (let i = 0; i < 16; i++) {
         block[i] = i < len ? acc[i]! ^ data[offset + i]! : acc[i]!;
       }
-      gfMul(block, h, acc);
+      gfMul(block, h, acc, zScratch, vScratch);
     }
   };
 
@@ -164,7 +170,7 @@ function ghash(h: Uint8Array, aad: Uint8Array, ciphertext: Uint8Array): Uint8Arr
   view.setBigUint64(0, aadBits, false);
   view.setBigUint64(8, ctBits, false);
   for (let i = 0; i < 16; i++) block[i] = acc[i]! ^ lenBlock[i]!;
-  gfMul(block, h, acc);
+  gfMul(block, h, acc, zScratch, vScratch);
   return acc;
 }
 
@@ -264,6 +270,13 @@ export function aes256GcmDecryptPure(
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;

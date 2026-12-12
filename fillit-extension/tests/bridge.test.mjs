@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash, randomBytes, webcrypto } from 'node:crypto';
@@ -15,14 +15,16 @@ import {
   buildBridgeShareUrl,
   createBridgeSessionCredentials,
   decodeChunkFrame,
-  decryptFile,
   decryptManifest,
   encodeChunkFrame,
-  encryptFile,
   encryptManifest,
+  normalizeRelayUrl,
 } from '../core/pipeBridge.ts';
 import { BridgeSenderClient } from '../core/bridgeSender.ts';
 import { mutateFile, slicePdf } from '../core/fileMutator.ts';
+import { matchGraph } from '../core/matcherEngine.ts';
+import { transformValue } from '../core/transformationEngine.ts';
+import { executeLiveAi } from '../core/aiCoPilotEngine.ts';
 import { createNodeRelay } from '../scripts/relay-core.mjs';
 import { STANDALONE_BRIDGE_HTML } from '../scripts/bridge-html.mjs';
 import { detectLanIp } from '../scripts/lan-ip.mjs';
@@ -121,16 +123,10 @@ test('Chunked manifest & FLC1 binary frame round-trip and integrity checks', asy
   await assert.rejects(() => decodeChunkFrame(tamperedFrame, rawKey));
 });
 
-test('Legacy encryptFile / decryptFile and buildBridgeShareUrl keep key in fragment', async () => {
-  const { rawKey, keyBase64, sessionId } = createBridgeSessionCredentials();
-  const file = new File([new TextEncoder().encode('hello fillit')], 'note.txt', { type: 'text/plain' });
-  const encrypted = await encryptFile(file, rawKey);
-  const decrypted = await decryptFile(encrypted.buffer, keyBase64);
-  assert.equal(decrypted.name, 'note.txt');
-  assert.equal(await decrypted.text(), 'hello fillit');
-
+test('buildBridgeShareUrl keeps key in fragment and normalizeRelayUrl defaults bare LAN hosts to http', () => {
+  const { keyBase64, sessionId } = createBridgeSessionCredentials();
   const url = buildBridgeShareUrl({
-    baseUrl: 'https://relay.example.com/',
+    baseUrl: 'http://192.168.1.10:3000/',
     bridgePath: '/bridge',
     sessionId,
     keyBase64,
@@ -139,6 +135,10 @@ test('Legacy encryptFile / decryptFile and buildBridgeShareUrl keep key in fragm
   assert.equal(parsed.searchParams.get('s'), sessionId);
   assert.equal(parsed.searchParams.get('k'), null);
   assert.ok(parsed.hash.startsWith('#k='));
+
+  assert.equal(normalizeRelayUrl('192.168.1.10:3000/'), 'http://192.168.1.10:3000');
+  assert.equal(normalizeRelayUrl('https://lan.local/'), 'https://lan.local');
+  assert.equal(normalizeRelayUrl(''), '');
 });
 
 test('Standalone bridge HTML script parses cleanly with zero syntax errors', () => {
@@ -515,14 +515,6 @@ test('fileMutator converts raster image to PDF and preserves portrait aspect rat
   }
 });
 
-test('relay-worker bridgeHtml matches fillit-extension bridge-html', () => {
-  const extHtml = readFileSync(new URL('../scripts/bridge-html.mjs', import.meta.url), 'utf8')
-    .replace('export const STANDALONE_BRIDGE_HTML =', '');
-  const workerHtml = readFileSync(new URL('../../relay-worker/src/bridgeHtml.ts', import.meta.url), 'utf8')
-    .replace('export const STANDALONE_BRIDGE_HTML: string =', '');
-  assert.equal(workerHtml.trim(), extHtml.trim());
-});
-
 test('Relay does not replay already-delivered or acknowledged transfers on WS reconnect', async () => {
   const relay = createNodeRelay();
   const server = http.createServer((req, res) => {
@@ -600,7 +592,7 @@ test('Relay does not replay already-delivered or acknowledged transfers on WS re
   }
 });
 
-test('fileMutator normalizes .jpeg <-> .jpg equivalence', async () => {
+test('fileMutator normalizes .jpeg <-> .jpg equivalence and extensionless MIME matches', async () => {
   const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
   const jpegFile = new File([jpgBytes], 'id-card.jpeg', { type: 'image/jpeg' });
   const result = await mutateFile(jpegFile, {
@@ -610,151 +602,81 @@ test('fileMutator normalizes .jpeg <-> .jpg equivalence', async () => {
   });
   assert.equal(result.file.name, 'id-card.jpg');
   assert.equal(result.file.type, 'image/jpeg');
-});
 
-test('relay-worker BridgeSessionDO compiles cleanly with TS and handles CORS, /bridge, HTTP fallback, and ack pruning', async () => {
-  const ts = (await import('typescript')).default;
-  const { fileURLToPath } = await import('node:url');
-  const workerFile = fileURLToPath(new URL('../../relay-worker/src/index.ts', import.meta.url));
-  const workerSource = readFileSync(workerFile, 'utf8');
-
-  // Typecheck relay-worker/src/index.ts with minimal Cloudflare Workers ambient declarations
-  const cfAmbientDts = `
-    interface DurableObjectState { storage: { setAlarm(time: number): Promise<void> }; }
-    interface DurableObjectNamespace { idFromName(name: string): unknown; get(id: unknown): { fetch(req: Request): Promise<Response> }; }
-    interface DurableObject { fetch(request: Request): Response | Promise<Response>; alarm?(): void | Promise<void>; }
-    declare class WebSocketPair { 0: WebSocket; 1: WebSocket & { accept(): void }; }
-    interface ResponseInit { webSocket?: WebSocket | null; }
-  `;
-  const compilerOpts = {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
-    strict: true,
-    noEmit: true,
-    skipLibCheck: true,
-  };
-  const host = ts.createCompilerHost(compilerOpts);
-  const origFileExists = host.fileExists.bind(host);
-  const origReadFile = host.readFile.bind(host);
-  const origGetSourceFile = host.getSourceFile.bind(host);
-  host.fileExists = (f) => f === 'cf-ambient.d.ts' || origFileExists(f);
-  host.readFile = (f) => (f === 'cf-ambient.d.ts' ? cfAmbientDts : origReadFile(f));
-  host.getSourceFile = (fileName, lang) => {
-    if (fileName === 'cf-ambient.d.ts') return ts.createSourceFile(fileName, cfAmbientDts, lang);
-    return origGetSourceFile(fileName, lang);
-  };
-  const program = ts.createProgram(['cf-ambient.d.ts', workerFile], compilerOpts, host);
-  const diags = ts.getPreEmitDiagnostics(program).filter((d) => d.file && !d.file.fileName.includes('node_modules'));
-  assert.deepEqual(diags.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
-
-  // Transpile worker + bridgeHtml into executable ESM for runtime DO verification
-  const patchedSource = workerSource.replace(
-    "import { STANDALONE_BRIDGE_HTML } from './bridgeHtml';",
-    `const STANDALONE_BRIDGE_HTML = ${JSON.stringify(STANDALONE_BRIDGE_HTML)};`,
-  );
-  const transpiled = ts.transpileModule(patchedSource, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  const extensionless = new File([jpgBytes], 'photo', { type: 'image/jpeg' });
+  const extlessResult = await mutateFile(extensionless, {
+    maxSizeKB: 50,
+    allowedFormats: ['.JPG'],
+    suggestedCategory: 'Identity',
   });
-  const workerMod = await import(`data:text/javascript;base64,${Buffer.from(transpiled.outputText, 'utf8').toString('base64')}`);
-  const worker = workerMod.default;
-  const BridgeSessionDO = workerMod.BridgeSessionDO;
-
-  const mockState = {
-    storage: {
-      async setAlarm() {},
-    },
-  };
-  const instances = new Map();
-  const env = {
-    BRIDGE_SESSIONS: {
-      idFromName(name) { return name; },
-      get(id) {
-        if (!instances.has(id)) instances.set(id, new BridgeSessionDO(mockState));
-        return instances.get(id);
-      },
-    },
-  };
-
-  // Health & Bridge HTML & CORS
-  const health = await worker.fetch(new Request('https://relay.example.com/health'), env);
-  assert.equal(health.status, 200);
-  assert.equal((await health.json()).runtime, 'cloudflare-workers');
-
-  const html = await worker.fetch(new Request('https://relay.example.com/bridge'), env);
-  assert.equal(html.status, 200);
-  assert.match(await html.text(), /pureEncrypt/);
-
-  const preflight = await worker.fetch(
-    new Request('https://relay.example.com/api/bridge/s1/chunk', { method: 'OPTIONS' }),
-    env,
-  );
-  assert.equal(preflight.status, 204);
-  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
-
-  // Transfer + poll + ack prune
-  const { sessionId, rawKey } = createBridgeSessionCredentials();
-  const transferId = createUuid();
-  const payload = new TextEncoder().encode('cf-do-bytes');
-  const manifest = {
-    transferId,
-    name: 'worker-test.txt',
-    mimeType: 'text/plain',
-    size: payload.byteLength,
-    lastModified: Date.now(),
-    totalChunks: 1,
-    chunkSize: BRIDGE_CHUNK_SIZE,
-  };
-  const encManifest = await encryptManifest(manifest, rawKey);
-  const frame = await encodeChunkFrame(transferId, 0, 1, payload, rawKey);
-
-  const mRes = await worker.fetch(
-    new Request(`https://relay.example.com/api/bridge/${sessionId}/message?role=sender`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'transfer_manifest', transferId, encryptedB64: encManifest }),
-    }),
-    env,
-  );
-  assert.equal(mRes.status, 202);
-
-  const cRes = await worker.fetch(
-    new Request(`https://relay.example.com/api/bridge/${sessionId}/chunk?role=sender`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: frame,
-    }),
-    env,
-  );
-  assert.equal(cRes.status, 202);
-
-  const poll1 = await worker.fetch(
-    new Request(`https://relay.example.com/api/bridge/${sessionId}/poll?role=receiver&after=0&wait=0`),
-    env,
-  );
-  const poll1Json = await poll1.json();
-  assert.equal(poll1Json.messages.length, 2);
-
-  // Send transfer_ack -> should prune transfer events
-  await worker.fetch(
-    new Request(`https://relay.example.com/api/bridge/${sessionId}/message?role=receiver`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'transfer_ack', transferId, status: 'received' }),
-    }),
-    env,
-  );
-
-  const poll2 = await worker.fetch(
-    new Request(`https://relay.example.com/api/bridge/${sessionId}/poll?role=receiver&after=0&wait=0`),
-    env,
-  );
-  const poll2Json = await poll2.json();
-  const leftover = poll2Json.messages.filter((m) => m.kind === 'binary' || (m.kind === 'text' && m.payload.includes('transfer_manifest')));
-  assert.equal(leftover.length, 0);
+  assert.equal(extlessResult.file.type, 'image/jpeg');
 });
 
-test('storageBridge preserves explicitly cleared relay URLs without reverting to defaults', async () => {
+test('matcherEngine ignores empty name/id tokens and transformationEngine guards salary rule', async () => {
+  const graph = {
+    version: 1,
+    updatedAt: 1,
+    isUserModified: false,
+    activePersonaId: 'dev',
+    personas: [{
+      id: 'dev',
+      name: 'Dev',
+      headline: 'Engineer',
+      profile: {
+        fullName: 'Vijay Vardhan', firstName: 'Vijay', lastName: 'Vardhan',
+        email: 'vijay@example.com', phone: '+91 98765 43210', phoneE164: '+919876543210',
+        phoneNational: '9876543210', city: 'City', state: 'State', country: 'India',
+        streetAddress: '12 Demo Street', company: 'Northstar', jobTitle: 'Engineer',
+        website: 'https://example.dev', github: '', linkedin: '', portfolio: '',
+        degree: 'B.Tech', school: 'Demo Inst', cgpa: '8.6', graduationDate: '2024-06-15',
+        startDate: '2022-08-01', dateOfBirth: '2002-03-14', yearsExperience: '3', bio: 'Builder',
+      },
+    }],
+    projects: [],
+    learnedFields: [{
+      id: 'lf-1',
+      personaId: 'dev',
+      label: 'Favorite Color',
+      value: 'Blue',
+      fieldType: 'text',
+      source: 'manual',
+      createdAt: 1,
+      updatedAt: 1,
+    }],
+  };
+
+  const unnamedEmail = {
+    fieldType: 'email',
+    isDropdownField: false,
+    autocomplete: '',
+    name: '',
+    id: '',
+    explicitText: ['Email Address'],
+    nearbyText: [],
+    sectionText: ['Annual Compensation'],
+    helperText: [],
+    errorText: [],
+    pageTitle: 'Form',
+    pageCompany: '',
+  };
+  const matches = matchGraph(unnamedEmail, graph);
+  assert.equal(matches.some((m) => m.id === 'learned-lf-1'), false);
+  assert.equal(matches[0]?.value, 'vijay@example.com');
+
+  assert.equal(
+    transformValue('streetAddress', '12 Demo Street', unnamedEmail),
+    '12 Demo Street',
+  );
+
+  const parsedResume = await executeLiveAi(
+    { type: 'PARSE_RESUME_TEXT', resumeText: 'Vijay Vardhan\nvijay@example.com\n+91 98765 43210\nSoftware Engineer' },
+    graph,
+  );
+  assert.equal(parsedResume.email, 'vijay@example.com');
+  assert.equal(parsedResume.fullName, 'Vijay Vardhan');
+});
+
+test('storageBridge preserves explicitly cleared LAN relay URL without reverting to defaults', async () => {
   const store = new Map();
   const prevLocalStorage = globalThis.localStorage;
   globalThis.localStorage = {
@@ -764,16 +686,54 @@ test('storageBridge preserves explicitly cleared relay URLs without reverting to
   };
   try {
     const { getBridgeConfig, setBridgeConfig } = await import('../core/storageBridge.ts');
-    await setBridgeConfig({ cloudRelayUrl: 'https://relay.example.com', autoDownload: true });
+    await setBridgeConfig({ lanRelayUrl: 'http://192.168.1.25:3000', autoDownload: true });
     let cfg = await getBridgeConfig();
-    assert.equal(cfg.cloudRelayUrl, 'https://relay.example.com');
+    assert.equal(cfg.lanRelayUrl, 'http://192.168.1.25:3000');
     assert.equal(cfg.autoDownload, true);
 
-    await setBridgeConfig({ cloudRelayUrl: '' });
+    await setBridgeConfig({ lanRelayUrl: '' });
     cfg = await getBridgeConfig();
-    assert.equal(cfg.cloudRelayUrl, '');
+    assert.equal(cfg.lanRelayUrl, '');
     assert.equal(cfg.autoDownload, true);
   } finally {
     globalThis.localStorage = prevLocalStorage;
+  }
+});
+
+test('subscribeToBridgeStorage emits distinct same-millisecond state transitions while deduplicating identical ones', async () => {
+  let msgListener = null;
+  const prevBrowser = globalThis.browser;
+  globalThis.browser = {
+    runtime: {
+      onMessage: {
+        addListener(fn) { msgListener = fn; },
+        removeListener() { msgListener = null; },
+      },
+    },
+  };
+  try {
+    const { subscribeToBridgeStorage } = await import('../core/storageBridge.ts');
+    const seen = [];
+    const unsub = subscribeToBridgeStorage({ onState: (s) => seen.push(s.connectionState) });
+    const base = {
+      sessionId: 's1',
+      keyBase64: 'k1',
+      relayUrl: 'http://192.168.1.10:3000',
+      bridgeUrl: 'http://192.168.1.10:3000/bridge?s=s1#k=k1',
+      transportMode: 'lan',
+      connectionState: 'connecting',
+      peerConnected: false,
+      transferProgress: 0,
+      activeFileName: '',
+      lastError: '',
+      updatedAt: 123456,
+    };
+    msgListener({ type: 'BRIDGE_STATE_CHANGED', bridgeState: base });
+    msgListener({ type: 'BRIDGE_STATE_CHANGED', bridgeState: { ...base } });
+    msgListener({ type: 'BRIDGE_STATE_CHANGED', bridgeState: { ...base, connectionState: 'waiting' } });
+    unsub();
+    assert.deepEqual(seen, ['connecting', 'waiting']);
+  } finally {
+    globalThis.browser = prevBrowser;
   }
 });
